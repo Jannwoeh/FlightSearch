@@ -19,13 +19,22 @@ on:
 jobs:
   flight-search:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - name: Check out repository (SHA-256)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" fetch --no-tags --depth=1 origin "$TARGET_REF"
+          git checkout FETCH_HEAD
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -36,7 +45,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Restore SQLite Cache & Deal History
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: flights.db
           key: flights-db-${{ github.run_id }}
@@ -71,7 +80,7 @@ jobs:
 
       - name: Upload HTML Report Artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: flight-search-report
           path: latest_report.html

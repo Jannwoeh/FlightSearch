@@ -1,0 +1,98 @@
+{
+  "type": "OBJECT",
+  "properties": {
+    "verdict": {
+      "type": "STRING",
+      "enum": ["APPROVE", "WARN", "CHANGES_REQUESTED"],
+      "description": "Final review verdict. CHANGES_REQUESTED blocks the merge via CI exit code 1."
+    },
+    "summary": {
+      "type": "STRING",
+      "description": "Concise 1-2 sentence German summary of the changes in this PR."
+    },
+    "criteria": {
+      "type": "OBJECT",
+      "description": "Mandatory individual evaluation of each of the 5 review criteria.",
+      "properties": {
+        "security_and_privacy": {
+          "type": "OBJECT",
+          "properties": {
+            "status": { "type": "STRING", "enum": ["PASS", "WARN", "FAIL"] },
+            "feedback": { "type": "STRING", "description": "Short, concrete German feedback on security and privacy." }
+          },
+          "required": ["status", "feedback"]
+        },
+        "architecture_and_maintainability": {
+          "type": "OBJECT",
+          "properties": {
+            "status": { "type": "STRING", "enum": ["PASS", "WARN", "FAIL"] },
+            "feedback": { "type": "STRING", "description": "Short, concrete German feedback on architecture, AGENTS.md, dependencies, and code style." }
+          },
+          "required": ["status", "feedback"]
+        },
+        "bugs_and_robustness": {
+          "type": "OBJECT",
+          "properties": {
+            "status": { "type": "STRING", "enum": ["PASS", "WARN", "FAIL"] },
+            "feedback": { "type": "STRING", "description": "Short, concrete German feedback on bugs, error handling, timeouts, and database safety." }
+          },
+          "required": ["status", "feedback"]
+        },
+        "tests_and_documentation": {
+          "type": "OBJECT",
+          "properties": {
+            "status": { "type": "STRING", "enum": ["PASS", "WARN", "FAIL"] },
+            "feedback": { "type": "STRING", "description": "Short, concrete German feedback on unit tests and documentation consistency." }
+          },
+          "required": ["status", "feedback"]
+        },
+        "previous_comments": {
+          "type": "OBJECT",
+          "properties": {
+            "status": { "type": "STRING", "enum": ["PASS", "WARN", "FAIL"] },
+            "feedback": { "type": "STRING", "description": "Short, concrete German feedback on whether prior PR/review comments were addressed." }
+          },
+          "required": ["status", "feedback"]
+        }
+      },
+      "required": [
+        "security_and_privacy",
+        "architecture_and_maintainability",
+        "bugs_and_robustness",
+        "tests_and_documentation",
+        "previous_comments"
+      ]
+    },
+    "critical_issues": {
+      "type": "ARRAY",
+      "description": "Real bugs, security vulnerabilities, or privacy/AGENTS.md violations. Empty array if none found.",
+      "items": {
+        "type": "OBJECT",
+        "properties": {
+          "file": { "type": "STRING", "description": "Affected file path (or 'general')." },
+          "description": { "type": "STRING", "description": "Clear, actionable German description of the critical issue." }
+        },
+        "required": ["file", "description"]
+      }
+    },
+    "suggestions": {
+      "type": "ARRAY",
+      "description": "Optional non-blocking improvements. Empty array if everything is clean.",
+      "items": {
+        "type": "OBJECT",
+        "properties": {
+          "file": { "type": "STRING", "description": "Affected file path (or 'general')." },
+          "description": { "type": "STRING", "description": "Short, concrete German improvement suggestion." }
+        },
+        "required": ["file", "description"]
+      }
+    }
+  },
+  "required": [
+    "verdict",
+    "summary",
+    "criteria",
+    "critical_issues",
+    "suggestions"
+  ]
+}
