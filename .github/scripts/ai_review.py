@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Automated PR Code Reviewer powered by the Google Gemini API.
-Uses only Python standard library modules so requirements.txt stays minimal.
+Uses SSE streaming, low thinking latency, 10-attempt retry with backoff,
+and automatic fallback model handling — using only Python standard library.
 """
 
 import json
@@ -11,14 +12,16 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Optional
+from typing import Optional, Tuple
 
 COMMENT_MARKER = "<!-- flightsearch-ai-review -->"
 MAX_DIFF_CHARS = 60_000
 MAX_RETRIES = 10
+PRIMARY_ATTEMPTS = 3
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
-BASE_RETRY_DELAY_SECONDS = 15
-MAX_RETRY_DELAY_SECONDS = 60
+BASE_RETRY_DELAY_SECONDS = 10
+MAX_RETRY_DELAY_SECONDS = 45
+STREAM_CHUNK_TIMEOUT_SECONDS = 90
 
 
 def get_pr_diff(base_ref: str) -> str:
@@ -41,14 +44,64 @@ def load_agents_rules() -> str:
         return f.read()
 
 
+def _stream_gemini_once(api_key: str, model: str, prompt: str) -> str:
+    """Execute a single SSE-streaming Gemini generateContent call."""
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:streamGenerateContent?alt=sse&key={api_key}"
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 2048,
+            "thinkingConfig": {"thinkingLevel": "LOW"},
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    chunks = []
+    with urllib.request.urlopen(req, timeout=STREAM_CHUNK_TIMEOUT_SECONDS) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            event = json.loads(data_str)
+            for cand in event.get("candidates", []):
+                for part in cand.get("content", {}).get("parts", []):
+                    if part.get("thought"):
+                        continue
+                    text = part.get("text")
+                    if text:
+                        chunks.append(text)
+
+    result = "".join(chunks).strip()
+    if not result:
+        raise RuntimeError(f"Gemini ({model}) returned an empty streamed response.")
+    return result
+
+
 def call_gemini_review(
     api_key: str,
     model: str,
     pr_title: str,
     diff: str,
     agents_rules: str,
-) -> str:
-    """Send the PR diff and project rules to the Gemini REST API."""
+    fallback_model: str = "gemini-3.5-flash-lite",
+) -> Tuple[str, str]:
+    """
+    Send the PR diff and project rules to the Gemini REST API with SSE streaming,
+    up to MAX_RETRIES attempts, and automatic fallback when the primary model is overloaded.
+    Returns (review_text, used_model).
+    """
     prompt = f"""Du bist ein erfahrener Senior-Python-Entwickler und Security-Reviewer für das Repository FlightSearch.
 Prüfe den folgenden Pull-Request-Diff streng anhand der Projektregeln aus AGENTS.md.
 
@@ -73,28 +126,35 @@ Erstelle ein präzises, technisches Code-Review auf Deutsch mit exakt diesen Abs
 Halte dich kurz, konkret und konstruktiv. Wiederhole keinen unveränderten Code.
 """
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{model}:generateContent?key={api_key}"
-    )
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2},
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-
-    data = None
     for attempt in range(1, MAX_RETRIES + 1):
+        use_fallback = (
+            bool(fallback_model)
+            and fallback_model != model
+            and attempt > PRIMARY_ATTEMPTS
+        )
+        active_model = fallback_model if use_fallback else model
+        if use_fallback and attempt == PRIMARY_ATTEMPTS + 1:
+            print(
+                f"Primary model '{model}' unavailable after {PRIMARY_ATTEMPTS} attempts; "
+                f"switching to fallback model '{fallback_model}'.",
+                flush=True,
+            )
+
+        started = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                break
+            print(
+                f"Calling Gemini API ({active_model}, attempt {attempt}/{MAX_RETRIES})...",
+                flush=True,
+            )
+            text = _stream_gemini_once(api_key=api_key, model=active_model, prompt=prompt)
+            elapsed = time.monotonic() - started
+            print(
+                f"Gemini review generated by '{active_model}' in {elapsed:.1f}s.",
+                flush=True,
+            )
+            return text, active_model
         except urllib.error.HTTPError as exc:
+            elapsed = time.monotonic() - started
             if exc.code not in RETRYABLE_HTTP_CODES or attempt == MAX_RETRIES:
                 raise
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
@@ -103,28 +163,24 @@ Halte dich kurz, konkret und konstruktiv. Wiederhole keinen unveränderten Code.
             else:
                 delay = min(BASE_RETRY_DELAY_SECONDS * attempt, MAX_RETRY_DELAY_SECONDS)
             print(
-                f"Gemini API returned HTTP {exc.code} (attempt {attempt}/{MAX_RETRIES}). "
-                f"Retrying in {delay}s...",
+                f"Gemini API ({active_model}) returned HTTP {exc.code} after {elapsed:.1f}s "
+                f"(attempt {attempt}/{MAX_RETRIES}). Retrying in {delay}s...",
                 flush=True,
             )
             time.sleep(delay)
         except (TimeoutError, urllib.error.URLError) as exc:
+            elapsed = time.monotonic() - started
             if attempt == MAX_RETRIES:
                 raise
             delay = min(BASE_RETRY_DELAY_SECONDS * attempt, MAX_RETRY_DELAY_SECONDS)
             print(
-                f"Transient network/timeout error during Gemini API call ({exc}) "
+                f"Transient network/timeout error on '{active_model}' after {elapsed:.1f}s ({exc}) "
                 f"(attempt {attempt}/{MAX_RETRIES}). Retrying in {delay}s...",
                 flush=True,
             )
             time.sleep(delay)
 
-    candidates = (data or {}).get("candidates", [])
-    if not candidates:
-        raise RuntimeError(f"Gemini returned no candidates: {data}")
-
-    parts = candidates[0].get("content", {}).get("parts", [])
-    return "".join(p.get("text", "") for p in parts).strip()
+    raise RuntimeError("Exhausted all Gemini API retry attempts.")
 
 
 def github_api_request(
@@ -150,9 +206,26 @@ def github_api_request(
         return json.loads(resp.read().decode("utf-8"))
 
 
-def upsert_pr_comment(repo: str, pr_number: str, token: str, review_markdown: str) -> None:
+def upsert_pr_comment(
+    repo: str,
+    pr_number: str,
+    token: str,
+    review_markdown: str,
+    used_model: str,
+    primary_model: str,
+) -> None:
     """Create or update a single marked AI review comment on the Pull Request."""
-    full_body = f"{COMMENT_MARKER}\n## 🤖 Gemini AI Code Review\n\n{review_markdown}\n"
+    model_note = (
+        f"`{used_model}`"
+        if used_model == primary_model
+        else f"`{used_model}` *(Fallback wegen Überlastung von `{primary_model}`)*"
+    )
+    full_body = (
+        f"{COMMENT_MARKER}\n"
+        f"## 🤖 Gemini AI Code Review\n"
+        f"_Modell: {model_note}_\n\n"
+        f"{review_markdown}\n"
+    )
     comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments?per_page=100"
     comments = github_api_request(comments_url, token, method="GET")
 
@@ -188,6 +261,7 @@ def main() -> int:
     pr_title = os.getenv("PR_TITLE", "").strip()
     base_ref = os.getenv("BASE_REF", "main").strip()
     model = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
+    fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
 
     if not all([github_token, repo, pr_number]):
         print("Missing required GitHub Actions environment variables.", file=sys.stderr)
@@ -200,14 +274,22 @@ def main() -> int:
 
     agents_rules = load_agents_rules()
     try:
-        review_text = call_gemini_review(
+        review_text, used_model = call_gemini_review(
             api_key=api_key,
             model=model,
             pr_title=pr_title,
             diff=diff,
             agents_rules=agents_rules,
+            fallback_model=fallback_model,
         )
-        upsert_pr_comment(repo=repo, pr_number=pr_number, token=github_token, review_markdown=review_text)
+        upsert_pr_comment(
+            repo=repo,
+            pr_number=pr_number,
+            token=github_token,
+            review_markdown=review_text,
+            used_model=used_model,
+            primary_model=model,
+        )
     except urllib.error.HTTPError as exc:
         error_body = exc.read().decode("utf-8", errors="replace")
         print(f"HTTP error during AI review ({exc.code}): {error_body[:500]}", file=sys.stderr)
