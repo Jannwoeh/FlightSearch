@@ -28,13 +28,17 @@ Prüfe den Pull-Request-Diff streng, sachlich und konstruktiv anhand der Projekt
 
 5. **Prüfung bisheriger PR- & Review-Kommentare**
    - Prüfe explizit alle vorherigen Timeline- und Inline-Kommentare gegen den aktuellen Diff.
-   - Markiere jeden relevanten Punkt als `RESOLVED` (sauber umgesetzt), `OPEN` (noch nicht oder nur teilweise umgesetzt) oder `INFO`.
+   - Bewerte im Kriterium `previous_comments` mit `PASS` (alle relevanten Punkte umgesetzt oder keine offenen Punkte), `WARN` (nur kleine optionale Punkte offen) oder `FAIL` (kritische Punkte noch nicht umgesetzt).
+
+## Pflicht zur Einzelbewertung
+
+Gib im Objekt `criteria` für **jedes einzelne** der 5 Prüfkriterien eine gesonderte Bewertung (`PASS`, `WARN` oder `FAIL`) und eine kurze, konkrete Rückmeldung auf Deutsch an.
 
 ## Entscheidungsregeln für `verdict`
 
-- **`APPROVE`**: Keine kritischen Probleme, keine offenen Blocker aus früheren Kommentaren und keine zwingenden Änderungen nötig.
-- **`WARN`**: Keine kritischen Bugs/Sicherheitslücken, aber kleinere, sinnvolle Verbesserungen empfohlen.
-- **`CHANGES_REQUESTED`**: Echte Bugs, Sicherheits- oder Datenschutzrisiken, offene kritische Review-Punkte oder Verstöße gegen verbindliche Regeln aus `AGENTS.md`.
+- **`APPROVE`**: Alle 5 Prüfkriterien sind `PASS` (keine kritischen Probleme, keine zwingenden Änderungen nötig).
+- **`WARN`**: Kein Prüfkriterium ist `FAIL`, aber mindestens ein Kriterium hat `WARN` (kleine, nicht-blockierende Verbesserungen empfohlen).
+- **`CHANGES_REQUESTED`**: Mindestens ein Prüfkriterium ist `FAIL` (echte Bugs, Sicherheits-/Datenschutzrisiken, offene kritische Review-Punkte oder Verstöße gegen `AGENTS.md`). **Achtung:** Dieses Urteil blockiert den Merge über einen fehlgeschlagenen CI-Check (`exit 1`) – nutze es daher gezielt bei echten Blockern.
 
 ## Ausgabestil
 

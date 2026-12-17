@@ -216,9 +216,9 @@ def call_gemini_review(
     raise RuntimeError("Exhausted all Gemini API retry attempts.")
 
 
-def render_structured_review(raw_response: str) -> tuple[str, str]:
+def render_structured_review(raw_response: str) -> tuple[str, str, str]:
     """
-    Parse a schema-conforming JSON review into (status_banner, markdown_body).
+    Parse a schema-conforming JSON review into (verdict, status_banner, markdown_body).
     Falls back gracefully to raw text if the response is not JSON.
     """
     try:
@@ -226,40 +226,52 @@ def render_structured_review(raw_response: str) -> tuple[str, str]:
         if not isinstance(parsed, dict) or "verdict" not in parsed:
             raise ValueError("Missing verdict field")
     except (json.JSONDecodeError, ValueError):
-        return "", raw_response
+        return "WARN", "", raw_response
 
     verdict = parsed.get("verdict", "WARN")
     summary = parsed.get("summary", "").strip()
-    prev_checks = parsed.get("previous_comments_check") or []
+    criteria = parsed.get("criteria") or {}
     critical = parsed.get("critical_issues") or []
     suggestions = parsed.get("suggestions") or []
 
     banner_map = {
         "APPROVE": "> [!TIP]\n> **Alles sieht gut aus – Bereit zum Merge!**\n\n",
         "WARN": "> [!NOTE]\n> **Kleine Anpassungen empfohlen**\n\n",
-        "CHANGES_REQUESTED": "> [!CAUTION]\n> **Änderungen vor dem Merge erforderlich**\n\n",
+        "CHANGES_REQUESTED": "> [!CAUTION]\n> **Merge blockiert – Änderungen vor dem Merge erforderlich**\n\n",
     }
     verdict_text_map = {
         "APPROVE": "✅ Bereit zum Merge",
         "WARN": "⚠️ Kleine Anpassungen empfohlen",
-        "CHANGES_REQUESTED": "❌ Änderungen erforderlich",
+        "CHANGES_REQUESTED": "❌ Änderungen erforderlich (Merge blockiert)",
     }
-    status_icon = {"RESOLVED": "✅ Erledigt", "OPEN": "⏳ Noch offen", "INFO": "ℹ️ Hinweis"}
+    criterion_status_map = {
+        "PASS": "✅ OK",
+        "WARN": "⚠️ Hinweis",
+        "FAIL": "❌ Fehler",
+    }
+    criterion_labels = [
+        ("security_and_privacy", "1. Sicherheit & Datenschutz"),
+        ("architecture_and_maintainability", "2. Architektur & Wartbarkeit"),
+        ("bugs_and_robustness", "3. Bugs, Robustheit & Datenbank"),
+        ("tests_and_documentation", "4. Tests & Dokumentation"),
+        ("previous_comments", "5. Bisherige PR- & Review-Kommentare"),
+    ]
 
     lines: list[str] = [
-        "1. **Zusammenfassung**",
+        "### Zusammenfassung",
         summary or "Keine Zusammenfassung angegeben.",
         "",
-        "2. **Prüfung bisheriger Kommentare**",
+        "### Prüfung der Kriterien",
+        "| Prüfkriterium | Status | Rückmeldung |",
+        "| :--- | :---: | :--- |",
     ]
-    if prev_checks:
-        for item in prev_checks:
-            icon = status_icon.get(item.get("status", "INFO"), "ℹ️ Hinweis")
-            lines.append(f"- **{icon}:** {item.get('note', '').strip()}")
-    else:
-        lines.append("- ✅ Keine offenen Punkte aus früheren Kommentaren.")
+    for key, label in criterion_labels:
+        entry = criteria.get(key) or {}
+        st = criterion_status_map.get(entry.get("status", "WARN"), "⚠️ Hinweis")
+        fb = (entry.get("feedback") or "Keine Angabe.").strip().replace("\n", " ").replace("|", "\\|")
+        lines.append(f"| {label} | {st} | {fb} |")
 
-    lines.extend(["", "3. **Kritische Punkte (Bugs, Sicherheit, Datenschutz)**"])
+    lines.extend(["", "### Kritische Punkte (Bugs, Sicherheit, Datenschutz)"])
     if critical:
         for item in critical:
             fname = item.get("file", "general")
@@ -267,7 +279,7 @@ def render_structured_review(raw_response: str) -> tuple[str, str]:
     else:
         lines.append("- ✅ Keine kritischen Probleme gefunden.")
 
-    lines.extend(["", "4. **Verbesserungsvorschläge (Architektur, Tests, Code-Qualität)**"])
+    lines.extend(["", "### Verbesserungsvorschläge"])
     if suggestions:
         for item in suggestions:
             fname = item.get("file", "general")
@@ -277,11 +289,11 @@ def render_structured_review(raw_response: str) -> tuple[str, str]:
 
     lines.extend([
         "",
-        "5. **Fazit**",
+        "### Fazit",
         verdict_text_map.get(verdict, "⚠️ Kleine Anpassungen empfohlen"),
     ])
 
-    return banner_map.get(verdict, ""), "\n".join(lines)
+    return verdict, banner_map.get(verdict, ""), "\n".join(lines)
 
 
 def github_api_request(
@@ -304,7 +316,10 @@ def github_api_request(
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read().decode("utf-8").strip()
+        if not raw:
+            return {}
+        return json.loads(raw)
 
 
 def fetch_pr_comments(repo: str, pr_number: str, token: str) -> str:
@@ -373,15 +388,15 @@ def post_pr_comment(
     used_model: str,
     primary_model: str,
     commit_sha: str = "",
-) -> None:
-    """Post a new AI review comment to the Pull Request timeline."""
+) -> str:
+    """Post a new AI review comment to the Pull Request timeline and return the verdict."""
     model_note = (
         f"`{used_model}`"
         if used_model == primary_model
         else f"`{used_model}` *(Fallback wegen Überlastung von `{primary_model}`)*"
     )
     commit_note = f" · Commit `{commit_sha}`" if commit_sha else ""
-    banner, review_markdown = render_structured_review(raw_review_response)
+    verdict, banner, review_markdown = render_structured_review(raw_review_response)
     full_body = (
         f"## 🤖 Gemini AI Code Review\n"
         f"_Modell: {model_note}{commit_note}_\n\n"
@@ -390,7 +405,8 @@ def post_pr_comment(
     )
     post_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
     github_api_request(post_url, token, method="POST", body={"body": full_body})
-    print(f"Posted new AI review comment on PR #{pr_number}.")
+    print(f"Posted new AI review comment on PR #{pr_number} (verdict: {verdict}).")
+    return verdict
 
 
 def main() -> int:
@@ -438,7 +454,7 @@ def main() -> int:
             previous_comments=previous_comments,
             fallback_model=fallback_model,
         )
-        post_pr_comment(
+        verdict = post_pr_comment(
             repo=repo,
             pr_number=pr_number,
             token=github_token,
@@ -447,6 +463,12 @@ def main() -> int:
             primary_model=model,
             commit_sha=get_head_short_sha(),
         )
+        if verdict == "CHANGES_REQUESTED":
+            print(
+                "::error::Gemini AI Code Review verdict is CHANGES_REQUESTED. "
+                "Resolve the critical issues before merging."
+            )
+            return 1
     except urllib.error.HTTPError as exc:
         error_body = exc.read().decode("utf-8", errors="replace")
         print(f"HTTP error during AI review ({exc.code}): {error_body[:500]}", file=sys.stderr)
