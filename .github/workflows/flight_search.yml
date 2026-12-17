@@ -33,7 +33,7 @@ jobs:
           git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
@@ -44,7 +44,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Restore SQLite Cache & Deal History
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: flights.db
           key: flights-db-${{ github.run_id }}
@@ -79,7 +79,7 @@ jobs:
 
       - name: Upload HTML Report Artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: flight-search-report
           path: latest_report.html
