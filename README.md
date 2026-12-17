@@ -16,9 +16,6 @@ Vollautomatische, headless Flight-Search-Pipeline in **Python 3.11+**, die 2x t�
 | **Abflug- & Rückkehr-Flughäfen** | `STR`, `MUC`, `FRA`, `VIE`, `SZG`, `FMM` (Rückkehr kann abweichend sein!) |
 | **Vietnam-Gabelflug (Open-Jaw)**| Variante A: `HAN` ➔ `SGN` oder Variante B: `SGN` ➔ `HAN` |
 | **Erlaubte Stopover-Ziele** | `KUL`, `SIN`, `TPE`, `PEK`, `PKX`, `PVG`, `CAN`, `SZX`, `CTU`, `CKG`, `HKG` |
-| ❌ **Verbotene Stopover** | **Bangkok (`BKK`, `DMK`)** ist als 3–4 Tage Stopover **streng verboten**! (Transit < 24h ist erlaubt). |
-| ❌ **Nahost-Ausschluss** | **Nulltoleranz:** Keine Flüge über `DXB`, `DOH`, `AUH`, `RUH`, `JED`, `BAH`, `KWI`, `MCT`, `AMM`, `TLV` etc. Keine Nahost-Airlines (Emirates, Qatar, Etihad, Saudia etc.). |
-| 💰 **Budget & Zielpreis** | **Zielpreis: &le; 750 €** (als Top-Deal grün hervorgehoben) &bull; **Maximalpreis: 800 €** |
 
 ---
 
