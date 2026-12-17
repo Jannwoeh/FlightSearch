@@ -12,7 +12,6 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from typing import Optional, Tuple
 
 COMMENT_MARKER = "<!-- flightsearch-ai-review -->"
 MAX_DIFF_CHARS = 60_000
@@ -48,7 +47,7 @@ def _stream_gemini_once(api_key: str, model: str, prompt: str) -> str:
     """Execute a single SSE-streaming Gemini generateContent call."""
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{model}:streamGenerateContent?alt=sse&key={api_key}"
+        f"{model}:streamGenerateContent?alt=sse"
     )
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -61,7 +60,10 @@ def _stream_gemini_once(api_key: str, model: str, prompt: str) -> str:
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
         method="POST",
     )
 
@@ -96,7 +98,7 @@ def call_gemini_review(
     diff: str,
     agents_rules: str,
     fallback_model: str = "gemini-3.5-flash-lite",
-) -> Tuple[str, str]:
+) -> tuple[str, str]:
     """
     Send the PR diff and project rules to the Gemini REST API with SSE streaming,
     up to MAX_RETRIES attempts, and automatic fallback when the primary model is overloaded.
@@ -187,7 +189,7 @@ def github_api_request(
     url: str,
     token: str,
     method: str = "GET",
-    body: Optional[dict] = None,
+    body: dict | None = None,
 ) -> dict | list:
     """Execute an authenticated GitHub REST API request."""
     headers = {
