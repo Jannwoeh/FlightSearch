@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 
 MAX_DIFF_CHARS = 60_000
+MAX_COMMENTS_CHARS = 12_000
 MAX_RETRIES = 10
 PRIMARY_ATTEMPTS = 3
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
@@ -96,13 +97,19 @@ def call_gemini_review(
     pr_title: str,
     diff: str,
     agents_rules: str,
+    previous_comments: str = "",
     fallback_model: str = "gemini-3.5-flash-lite",
 ) -> tuple[str, str]:
     """
-    Send the PR diff and project rules to the Gemini REST API with SSE streaming,
-    up to MAX_RETRIES attempts, and automatic fallback when the primary model is overloaded.
-    Returns (review_text, used_model).
+    Send the PR diff, prior review comments, and project rules to the Gemini REST API
+    with SSE streaming, up to MAX_RETRIES attempts, and automatic fallback when the
+    primary model is overloaded. Returns (review_text, used_model).
     """
+    comments_section = (
+        f"\n## Bisherige PR- & Review-Kommentare\n{previous_comments}\n"
+        if previous_comments.strip()
+        else "\n## Bisherige PR- & Review-Kommentare\nKeine bisherigen Kommentare vorhanden.\n"
+    )
     prompt = f"""Du bist ein erfahrener Senior-Python-Entwickler und Security-Reviewer für das Repository FlightSearch.
 Prüfe den folgenden Pull-Request-Diff streng anhand der Projektregeln aus AGENTS.md.
 
@@ -111,7 +118,7 @@ Prüfe den folgenden Pull-Request-Diff streng anhand der Projektregeln aus AGENT
 
 ## Pull Request Titel
 {pr_title}
-
+{comments_section}
 ## Git Diff
 ```diff
 {diff}
@@ -120,9 +127,10 @@ Prüfe den folgenden Pull-Request-Diff streng anhand der Projektregeln aus AGENT
 ## Deine Aufgabe
 Erstelle ein präzises, technisches Code-Review auf Deutsch mit exakt diesen Abschnitten:
 1. **Zusammenfassung** (1–2 Sätze zu den Änderungen)
-2. **Kritische Punkte (Bugs, Sicherheit, Datenschutz)** (nur echte Probleme nennen; falls keine vorliegen, explizit mit `✅ Keine kritischen Probleme gefunden.` bestätigen)
-3. **Verbesserungsvorschläge (Architektur, Tests, Code-Qualität)** (kurze, konkrete Stichpunkte mit Dateinamen; falls alles sauber umgesetzt ist, explizit mit `✅ Alles sauber umgesetzt – keine weiteren Änderungen nötig.` bestätigen)
-4. **Fazit** (genau eine Zeile: `✅ Bereit zum Merge`, `⚠️ Kleine Anpassungen empfohlen` oder `❌ Änderungen erforderlich`)
+2. **Prüfung bisheriger Kommentare** (falls bisherige PR-/Review-Kommentare vorhanden sind: prüfe explizit, ob die angemerkt Punkte im aktuellen Diff umgesetzt wurden, und markiere sie als erledigt oder noch offen; falls keine Kommentare vorhanden waren, kurz bestätigen)
+3. **Kritische Punkte (Bugs, Sicherheit, Datenschutz)** (nur echte Probleme nennen; falls keine vorliegen, explizit mit `✅ Keine kritischen Probleme gefunden.` bestätigen)
+4. **Verbesserungsvorschläge (Architektur, Tests, Code-Qualität)** (kurze, konkrete Stichpunkte mit Dateinamen; falls alles sauber umgesetzt ist, explizit mit `✅ Alles sauber umgesetzt – keine weiteren Änderungen nötig.` bestätigen)
+5. **Fazit** (genau eine Zeile: `✅ Bereit zum Merge`, `⚠️ Kleine Anpassungen empfohlen` oder `❌ Änderungen erforderlich`)
 
 Halte dich kurz, konkret und konstruktiv. Wiederhole keinen unveränderten Code.
 """
@@ -207,6 +215,56 @@ def github_api_request(
         return json.loads(resp.read().decode("utf-8"))
 
 
+def fetch_pr_comments(repo: str, pr_number: str, token: str) -> str:
+    """Fetch existing PR timeline and inline code-review comments for review context."""
+    entries: list[tuple[str, str]] = []
+
+    try:
+        issue_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments?per_page=100"
+        issue_comments = github_api_request(issue_url, token, method="GET")
+        if isinstance(issue_comments, list):
+            for c in issue_comments:
+                body = (c.get("body") or "").strip()
+                if not body:
+                    continue
+                author = (c.get("user") or {}).get("login", "unknown")
+                created = c.get("created_at", "")
+                entries.append((created, f"### Timeline-Kommentar von @{author} ({created})\n{body}"))
+    except Exception as exc:
+        print(f"Warning: could not fetch PR timeline comments: {exc}", flush=True)
+
+    try:
+        review_url = f"https://api.github.com/repos/{repo}/pulls/{pr_number}/comments?per_page=100"
+        review_comments = github_api_request(review_url, token, method="GET")
+        if isinstance(review_comments, list):
+            for c in review_comments:
+                body = (c.get("body") or "").strip()
+                if not body:
+                    continue
+                author = (c.get("user") or {}).get("login", "unknown")
+                created = c.get("created_at", "")
+                path = c.get("path", "")
+                line = c.get("line") or c.get("original_line") or ""
+                loc = f"{path}:{line}" if line else path
+                entries.append(
+                    (created, f"### Inline-Review-Kommentar von @{author} ({loc}, {created})\n{body}")
+                )
+    except Exception as exc:
+        print(f"Warning: could not fetch PR inline review comments: {exc}", flush=True)
+
+    if not entries:
+        return ""
+
+    entries.sort(key=lambda item: item[0])
+    combined = "\n\n---\n\n".join(text for _, text in entries)
+    if len(combined) > MAX_COMMENTS_CHARS:
+        combined = (
+            "... [Ältere Kommentare gekürzt] ...\n\n"
+            + combined[-MAX_COMMENTS_CHARS:]
+        )
+    return combined
+
+
 def get_head_short_sha() -> str:
     """Return the short commit hash of HEAD."""
     try:
@@ -281,6 +339,9 @@ def main() -> int:
         return 0
 
     agents_rules = load_agents_rules()
+    previous_comments = fetch_pr_comments(repo=repo, pr_number=pr_number, token=github_token)
+    if previous_comments:
+        print(f"Loaded {len(previous_comments)} chars of previous PR/review comments.", flush=True)
     try:
         review_text, used_model = call_gemini_review(
             api_key=api_key,
@@ -288,6 +349,7 @@ def main() -> int:
             pr_title=pr_title,
             diff=diff,
             agents_rules=agents_rules,
+            previous_comments=previous_comments,
             fallback_model=fallback_model,
         )
         post_pr_comment(
