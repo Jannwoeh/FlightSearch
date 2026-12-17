@@ -8,12 +8,17 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Optional
 
 COMMENT_MARKER = "<!-- flightsearch-ai-review -->"
 MAX_DIFF_CHARS = 60_000
+MAX_RETRIES = 10
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+BASE_RETRY_DELAY_SECONDS = 15
+MAX_RETRY_DELAY_SECONDS = 60
 
 
 def get_pr_diff(base_ref: str) -> str:
@@ -82,10 +87,39 @@ Halte dich kurz, konkret und konstruktiv. Wiederhole keinen unveränderten Code.
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
 
-    candidates = data.get("candidates", [])
+    data = None
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                break
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRYABLE_HTTP_CODES or attempt == MAX_RETRIES:
+                raise
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            if retry_after and retry_after.isdigit():
+                delay = min(int(retry_after), MAX_RETRY_DELAY_SECONDS)
+            else:
+                delay = min(BASE_RETRY_DELAY_SECONDS * attempt, MAX_RETRY_DELAY_SECONDS)
+            print(
+                f"Gemini API returned HTTP {exc.code} (attempt {attempt}/{MAX_RETRIES}). "
+                f"Retrying in {delay}s...",
+                flush=True,
+            )
+            time.sleep(delay)
+        except (TimeoutError, urllib.error.URLError) as exc:
+            if attempt == MAX_RETRIES:
+                raise
+            delay = min(BASE_RETRY_DELAY_SECONDS * attempt, MAX_RETRY_DELAY_SECONDS)
+            print(
+                f"Transient network/timeout error during Gemini API call ({exc}) "
+                f"(attempt {attempt}/{MAX_RETRIES}). Retrying in {delay}s...",
+                flush=True,
+            )
+            time.sleep(delay)
+
+    candidates = (data or {}).get("candidates", [])
     if not candidates:
         raise RuntimeError(f"Gemini returned no candidates: {data}")
 
