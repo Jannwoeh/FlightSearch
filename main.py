@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""
+FlightSearch: Automated Multi-City & Open-Jaw Flight Search Pipeline
+South Germany -> Vietnam (HAN <-> SGN) + Asian Stopover (August/September 2027)
+"""
+
+import argparse
+from datetime import datetime
+import json
+import logging
+import os
+import sys
+from typing import Optional
+
+from config import config, SearchConfig
+from database.db import Database
+from database.models import Itinerary, FlightLeg, FlightSegment
+from database.airport_names import get_airport_name
+from engine.search_engine import SearchEngine
+from notifier.email_builder import build_email_content
+from notifier.mailer import FlightMailer
+from providers.factory import get_flight_provider
+
+
+def setup_logging(log_level: str = "INFO") -> None:
+    numeric_level = getattr(logging.LogLevel if hasattr(logging, "LogLevel") else logging, log_level.upper(), logging.INFO)
+    logging.basicConfig(
+        level=numeric_level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def show_database_status(db: Database, cfg: Optional[SearchConfig] = None) -> None:
+    """Print saved deals from SQLite with full details: city names, times, airlines, durations, and booking links."""
+    active_cfg = cfg or config
+    all_deals = db.get_best_deals(max_price=active_cfg.max_price_eur, limit=100)
+    # Filter to matching origin & return airports
+    deals = [
+        d for d in all_deals
+        if d['origin'] in active_cfg.origin_airports and d['return_airport'] in active_cfg.origin_airports
+    ][:10]
+
+    print("\n" + "=" * 80)
+    print(f"✈️ TOP-FLUGANGEBOTE AUS DER DATENBANK (Zielbudget: <= {active_cfg.max_price_eur:.2f} €):")
+    print(f"   Flughäfen: {', '.join(active_cfg.origin_airports)}")
+    print("=" * 80)
+    if not deals:
+        print("Bisher keine passenden Flugangebote für diese Flughäfen in der Datenbank gefunden.")
+        return
+
+    for idx, d in enumerate(deals, start=1):
+        orig_name = get_airport_name(d['origin'])
+        ret_name = get_airport_name(d['return_airport'])
+        hub_name = get_airport_name(d['stopover_hub'])
+        vn_entry = get_airport_name(d['vietnam_entry'])
+        vn_exit = get_airport_name(d['vietnam_exit'])
+
+        badge = "🟢 [TOP-DEAL <= 750€]" if d['total_price'] <= 750.0 else "🔵 [DEAL <= 800€]"
+        openjaw = f" (Gabelflug Rückkehr nach {ret_name})" if d['origin'] != d['return_airport'] else ""
+
+        print(f"\n#{idx:02d} {badge} GESAMTPREIS: {d['total_price']:.2f} € pro Person{openjaw}")
+        print(f"    Reiseroute: {orig_name} -> {hub_name} ({d['stopover_days']} Tage) -> Vietnam ({vn_entry} -> {vn_exit}, {d['vietnam_days']} Tage) -> {ret_name}")
+        print(f"    Reisedaten: {d['outbound_date']} bis {d['return_arrival_date']}")
+
+        # Parse raw legs if available
+        try:
+            raw = json.loads(d['raw_json'])
+            legs = raw.get('legs', [])
+            print("    Flugdetails:")
+            for leg_idx, leg in enumerate(legs, start=1):
+                airlines = ", ".join(leg.get('airlines', []))
+                dep_time = leg.get('departure_time', '')
+                arr_time = leg.get('arrival_time', '')
+                dep_t = dep_time.split('T')[1][:5] + " Uhr" if 'T' in dep_time else dep_time
+                arr_t = arr_time.split('T')[1][:5] + " Uhr" if 'T' in arr_time else arr_time
+                l_orig = get_airport_name(leg.get('origin', ''))
+                l_dest = get_airport_name(leg.get('destination', ''))
+                print(f"      Leg {leg_idx}: {leg.get('departure_date')} | {l_orig} -> {l_dest}")
+                print(f"             Airline: {airlines} | Abflug: {dep_t} - Ankunft: {arr_t}")
+            deep_links = raw.get('deep_links', {})
+            if deep_links.get('google_flights'):
+                print(f"    🛒 Wo buchen (Google Flights): {deep_links['google_flights']}")
+        except Exception:
+            pass
+        print("-" * 80)
+    print("=" * 80 + "\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Automated Multi-City & Open-Jaw Flight Search (South Germany -> Vietnam + Asia Stopover, Aug 2027)"
+    )
+    parser.add_argument(
+        "--provider",
+        choices=["mock", "serpapi", "tequila", "direct"],
+        default=None,
+        help="Flight search provider override: direct (keyless Google Flights), serpapi, tequila, mock",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Execute search and generate report without sending live emails",
+    )
+    parser.add_argument(
+        "--force-email",
+        action="store_true",
+        help="Always send email with current top deals regardless of whether they were notified before",
+    )
+    parser.add_argument(
+        "--step-days",
+        type=int,
+        default=None,
+        help="Departure stride in days (e.g. 3 = sample departures every 3rd day in August)",
+    )
+    parser.add_argument(
+        "--max-deals",
+        type=int,
+        default=25,
+        help="Maximum number of top deals to display and include in email",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Show current database deals and exit",
+    )
+    parser.add_argument(
+        "--export-html",
+        type=str,
+        default=None,
+        help="Save generated HTML email to specified file (e.g. report.html)",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass local cache and query live flights directly from provider",
+    )
+    parser.add_argument(
+        "--clear-cache",
+        action="store_true",
+        help="Clear search cache table in SQLite and exit",
+    )
+    parser.add_argument(
+        "--origins",
+        type=str,
+        default=None,
+        help="Comma-separated list of origin/return airports to use (e.g. --origins FRA,MUC,STR,SZG)",
+    )
+    parser.add_argument(
+        "--exclude-airports",
+        "--exclude",
+        dest="exclude_airports",
+        type=str,
+        default=None,
+        help="Comma-separated list of airports to exclude (e.g. --exclude VIE or --exclude VIE,SZG)",
+    )
+    parser.add_argument(
+        "--log-level",
+        default=config.log_level,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging verbosity",
+    )
+
+    args = parser.parse_args()
+    setup_logging(args.log_level)
+    logger = logging.getLogger("flight_search")
+
+    cfg = config
+    if args.provider:
+        cfg.flight_provider = args.provider
+    if args.step_days:
+        cfg.departure_step_days = args.step_days
+    if args.origins:
+        cfg.origin_airports = [a.strip().upper() for a in args.origins.split(",") if a.strip()]
+    if args.exclude_airports:
+        excluded = {a.strip().upper() for a in args.exclude_airports.split(",") if a.strip()}
+        cfg.origin_airports = [a for a in cfg.origin_airports if a not in excluded]
+        cfg.allowed_stopover_hubs = [h for h in cfg.allowed_stopover_hubs if h not in excluded]
+
+    db = Database(cfg.sqlite_db_path)
+
+    if args.clear_cache:
+        deleted = db.clear_cache()
+        logger.info(f"Search cache successfully cleared ({deleted} entries removed).")
+        return 0
+
+    if args.status:
+        show_database_status(db, cfg)
+        return 0
+
+    logger.info("Initializing Flight Search Pipeline...")
+    logger.info(f"Origins / Return airports: {', '.join(cfg.origin_airports)}")
+    if args.exclude_airports:
+        logger.info(f"Excluded airports: {args.exclude_airports.upper()}")
+    logger.info(f"Target: South Germany -> Vietnam (HAN <-> SGN) + Stopover ({', '.join(cfg.allowed_stopover_hubs)})")
+    logger.info(f"Budget: Top Deals <= {cfg.top_deal_price_eur:.0f} EUR, Max <= {cfg.max_price_eur:.0f} EUR")
+    logger.info(f"Provider: {cfg.flight_provider} | Stride: {cfg.departure_step_days} days | Workers: {cfg.max_parallel_workers}")
+    if args.no_cache:
+        logger.info("Bypassing cache (--no-cache): Alle Flugstrecken werden live neu abgefragt! 🌐")
+
+    engine = SearchEngine(cfg=cfg, db=db, no_cache=args.no_cache)
+    all_deals, deals_to_notify = engine.execute_search(max_deals=args.max_deals)
+
+    logger.info(f"Search complete. Total valid deals found: {len(all_deals)} (Deals to notify: {len(deals_to_notify)})")
+
+    # Determine which deals to report (new/dropped or all top deals if forced/always)
+    reporting_deals = all_deals if (args.force_email or cfg.always_send_email) else (deals_to_notify or all_deals)
+
+    # Export HTML if requested
+    if args.export_html and reporting_deals:
+        subject, html_content, _ = build_email_content(reporting_deals)
+        with open(args.export_html, "w", encoding="utf-8") as f:
+            f.write(html_content)
+        logger.info(f"HTML email preview saved to: {args.export_html}")
+
+    # Handle Email dispatch
+    mailer = FlightMailer(cfg)
+    should_send = (
+        bool(deals_to_notify)
+        or args.force_email
+        or cfg.always_send_email
+        or (not all_deals and cfg.send_status_email_if_empty)
+    )
+
+    if should_send and reporting_deals:
+        success = mailer.send_deals_notification(
+            deals=reporting_deals,
+            is_dry_run=args.dry_run,
+        )
+        if success:
+            if deals_to_notify:
+                db.mark_notified([d.signature for d in deals_to_notify])
+                logger.info(f"Marked {len(deals_to_notify)} deals as notified in database.")
+            else:
+                logger.info("Top deals email sent successfully.")
+    else:
+        logger.info("No new deals or price drops detected since last run. No email dispatched.")
+
+    # Show summary in terminal
+    show_database_status(db)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
