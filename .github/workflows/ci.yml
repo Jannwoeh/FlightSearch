@@ -15,8 +15,23 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - name: Check out repository (SHA-256)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if [ -n "$PR_HEAD_REF" ]; then
+            git fetch --no-tags origin "$PR_BASE_REF" "$PR_HEAD_REF"
+            git checkout -B "$PR_HEAD_REF" "origin/$PR_HEAD_REF"
+          else
+            git fetch --no-tags --depth=1 origin "$TARGET_REF"
+            git checkout FETCH_HEAD
+          fi
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -88,8 +103,23 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - name: Check out repository (SHA-256)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if [ -n "$PR_HEAD_REF" ]; then
+            git fetch --no-tags origin "$PR_BASE_REF" "$PR_HEAD_REF"
+            git checkout -B "$PR_HEAD_REF" "origin/$PR_HEAD_REF"
+          else
+            git fetch --no-tags --depth=1 origin "$TARGET_REF"
+            git checkout FETCH_HEAD
+          fi
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
