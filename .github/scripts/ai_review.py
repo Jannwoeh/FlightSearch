@@ -82,7 +82,7 @@ Halte dich kurz, konkret und konstruktiv. Wiederhole keinen unveränderten Code.
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=180) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
     candidates = data.get("candidates", [])
