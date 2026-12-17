@@ -1,166 +1,230 @@
-# ✈️ Automated Multi-City & Open-Jaw Flight Search Pipeline
-### Süddeutschland ➔ Vietnam (HAN ⇄ SGN) + Asien-Stopover (August & September 2027)
+# FlightSearch
 
-Vollautomatische, headless Flight-Search-Pipeline in **Python 3.11+**, die 2x täglich nach günstigen Multi-City-Kombinationen für eine Vietnam-Reise mit Asien-Stopover sucht, Deals in einer lokalen SQLite-Datenbank historisiert (Deduplizierung & Preissturz-Erkennung) und die besten Ergebnisse per E-Mail an die in `.env` konfigurierte Adresse sendet.
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![GitHub Actions](https://img.shields.io/badge/automation-GitHub%20Actions-2088FF.svg)](.github/workflows/flight_search.yml)
+[![License](https://img.shields.io/badge/license-see%20LICENSE-lightgrey.svg)](LICENSE)
 
----
+Automatisierte, serverlose **Multi-City- & Open-Jaw-Flugsuch-Pipeline** in Python 3.11+.
 
-## 📋 Reisedaten & Hard Rules (Filterkriterien)
-
-| Parameter | Konfiguration / Regel |
-| :--- | :--- |
-| **Hinflug (Abflug DE)** | Flexibel zwischen **01.08.2027 und 31.08.2027** |
-| **Rückkehr (Ankunft DE)** | **Spätestens am 29.09.2027** (Deutsche Zeit / MESZ) |
-| **Aufenthalt Vietnam** | Exakt **12 bis 14 Tage** vor Ort |
-| **Aufenthalt Stopover** | Exakt **3 bis 4 Tage** vor Ort (entweder auf Hin- oder Rückweg) |
-| **Abflug- & Rückkehr-Flughäfen** | `STR`, `MUC`, `FRA`, `VIE`, `SZG`, `FMM` (Rückkehr kann abweichend sein!) |
-| **Vietnam-Gabelflug (Open-Jaw)**| Variante A: `HAN` ➔ `SGN` oder Variante B: `SGN` ➔ `HAN` |
-| **Erlaubte Stopover-Ziele** | `KUL`, `SIN`, `TPE`, `PEK`, `PKX`, `PVG`, `CAN`, `SZX`, `CTU`, `CKG`, `HKG` |
-| ❌ **Verbotene Stopover** | **Bangkok (`BKK`, `DMK`)** ist als 3–4 Tage Stopover **streng verboten**! (Transit < 24h ist erlaubt). |
-| ❌ **Nahost-Ausschluss** | **Nulltoleranz:** Keine Flüge über `DXB`, `DOH`, `AUH`, `RUH`, `JED`, `BAH`, `KWI`, `MCT`, `AMM`, `TLV` etc. Keine Nahost-Airlines (Emirates, Qatar, Etihad, Saudia etc.). |
-| 💰 **Budget & Zielpreis** | **Zielpreis: &le; 750 €** (als Top-Deal grün hervorgehoben) &bull; **Maximalpreis: 800 €** |
+`FlightSearch` kombiniert flexibel konfigurierbare Abflug- und Rückkehrflughäfen, Open-Jaw-Routen in Vietnam (`HAN` ↔ `SGN`) sowie mehrtägige Asien-Stopover, validiert alle Teilstrecken gegen strikte Routing- und Budgetregeln, persistiert Preisverläufe in SQLite (Caching, Deduplizierung, Preissturz-Erkennung) und versendet strukturierte HTML-/Plain-Text-Benachrichtigungen mit direkten Buchungs-Deep-Links.
 
 ---
 
-## 🔑 Provider & API-Optionen (Mit oder OHNE API-Key!)
+## Inhaltsverzeichnis
 
-Du hast die freie Wahl zwischen **3 Providern**:
-
-### Option 1 (Standard): Direct Keyless Google Flights (100% Kostenlos, KEIN API-Key!)
-* **Vorteil:** Du musst dich nirgendwo registrieren und keinen API-Key hinterlegen.
-* Der neue `DirectGoogleFlightsProvider` greift direkt auf Google Flights zu, handhabt Consent-Cookies und parst die Flug- und Preisdaten serverlos.
-* Konfiguration in `.env`:
-  ```bash
-  FLIGHT_PROVIDER=direct
-  ```
-
-### Option 2: SerpApi Google Flights API (mit API-Key)
-* Greift über SerpApi auf Google Flights zu (100 kostenlose Suchen/Monat).
-* Konfiguration in `.env`:
-  ```bash
-  FLIGHT_PROVIDER=serpapi
-  SERPAPI_KEY=dein_serpapi_key_hier
-  ```
-
-### Option 3: Kiwi.com Tequila API
-* Account & Key unter [tequila.kiwi.com](https://tequila.kiwi.com/)
-* Konfiguration in `.env`:
-  ```bash
-  FLIGHT_PROVIDER=tequila
-  TEQUILA_API_KEY=dein_tequila_key_hier
-  ```
+- [Architektur & Datenfluss](#architektur--datenfluss)
+- [Funktionsumfang & Standardregeln](#funktionsumfang--standardregeln)
+- [Flugdaten-Provider](#flugdaten-provider)
+- [Installation & Lokale Ausführung](#installation--lokale-ausführung)
+- [CLI-Referenz](#cli-referenz)
+- [Konfiguration (Umgebungsvariablen)](#konfiguration-umgebungsvariablen)
+- [Automatisierung (GitHub Actions & Cron)](#automatisierung-github-actions--cron)
+- [Projektstruktur](#projektstruktur)
+- [Tests & Qualitätssicherung](#tests--qualitätssicherung)
+- [Sicherheit & Datenschutz](#sicherheit--datenschutz)
 
 ---
 
-## 📧 E-Mail-Einrichtung (Gmail App-Passwort)
-Unabhängig vom Flug-Provider benötigst du für den Mailversand nur dein Gmail App-Passwort:
-1. Rufe dein Google-Konto auf: [Google Account Sicherheit](https://myaccount.google.com/security).
-2. Aktiviere die **2-Faktor-Authentifizierung** (falls noch nicht aktiv).
-3. Gehe zu **App-Passwörter** (oder suche in den Kontoeinstellungen nach "App-Passwörter").
-4. Erstelle ein neues App-Passwort mit dem Namen `Flugsuche`.
-5. Trage das generierte 16-stellige Passwort ein:
-   * `SMTP_USER=deine_email@gmail.com`
-   * `SMTP_PASSWORD=xxxx xxxx xxxx xxxx`
+## Architektur & Datenfluss
+
+Die Pipeline folgt einer strikten Schichtentrennung zwischen CLI (`main.py`), Provider-Adapter (`providers/`), Such- & Validierungs-Engine (`engine/`), SQLite-Persistenz (`database/`) und Benachrichtigung (`notifier/`).
+
+```mermaid
+flowchart LR
+    CLI["main.py (CLI)"] --> Config["SearchConfig (.env)"]
+    CLI --> Engine["SearchEngine"]
+    Engine --> Planner["SearchPlanner (Routen- & Datumskombinationen)"]
+    Engine --> Cache[("SQLite Cache & Deal-Historie")]
+    Engine --> Provider["BaseFlightProvider (Direct / SerpApi / Tequila / Mock)"]
+    Provider --> Filters["Validierungs- & Ausschlussfilter"]
+    Filters --> Links["Deep-Link-Generator"]
+    Links --> Cache
+    Engine --> Notifier["EmailBuilder & SMTP Mailer"]
+```
+
+- **Parallelisiertes Prefetching:** Einzelne Flugstrecken werden über `ThreadPoolExecutor` (`MAX_PARALLEL_WORKERS`) parallel abgefragt und mit TTL-basiertem Caching (`CACHE_TTL_HOURS`) in SQLite zwischengespeichert.
+- **Deduplizierung & Preissturz-Erkennung:** Jede gefundene Route erhält eine deterministische Signatur. Benachrichtigungen werden gezielt für neue Deals oder Preisreduktionen ausgelöst (optional erzwingbar via `--force-email` / `ALWAYS_SEND_EMAIL`).
+- **Fehlertoleranz:** Netzwerk-Timeouts oder Parsing-Fehler auf einzelnen Routen werden isoliert abgefangen und brechen den Gesamtlauf nicht ab.
 
 ---
 
-## 🛠️ Schnellstart (Lokal)
+## Funktionsumfang & Standardregeln
 
-### 1. Konfiguration vorbereiten
-Kopiere die Beispiel-Konfiguration:
+Die Standardkonfiguration in [`config.py`](config.py) ist auf Multi-City-/Open-Jaw-Verbindungen ausgelegt und vollständig über Umgebungsvariablen überschreibbar:
+
+| Parameter | Standardwert | Beschreibung |
+| :--- | :--- | :--- |
+| **Abflug- & Rückkehrflughäfen** | `FRA`, `MUC`, `STR`, `VIE`, `SZG` | Open-Jaw erlaubt (Abflug- und Rückkehrflughafen dürfen abweichen) |
+| **Vietnam-Gabelflug** | `HAN` ↔ `SGN` | Einreise über Hanoi / Ausreise über Ho-Chi-Minh-Stadt oder umgekehrt |
+| **Erlaubte Stopover-Hubs** | `KUL`, `SIN`, `TPE`, `PEK`, `PKX`, `PVG`, `CAN`, `SZX`, `CTU`, `CKG`, `HKG` | Mehrtägiger Aufenthalt auf Hin- oder Rückweg |
+| **Verbotene Stopover-Hubs** | `BKK`, `DMK` | Als 3–4-Tage-Stopover ausgeschlossen (reiner Transit < 24h zulässig) |
+| **Nahost-Ausschluss** | Aktiv (`MIDDLE_EAST_AIRPORTS` & `MIDDLE_EAST_AIRLINE_CODES`) | Nulltoleranz für Transit-Flughäfen (u. a. `DXB`, `DOH`, `AUH`, `RUH`, `MCT`, `AMM`, `TLV`) und Nahost-Airlines |
+| **Reisezeitraum** | Abflug `2027-08-01` bis `2027-08-31`, Rückkehr ≤ `2027-08-29` | Konfigurierbar über `OUTBOUND_*` und `LATEST_RETURN_ARRIVAL_DATE` |
+| **Aufenthaltsdauern** | Vietnam `12–14` Tage, Stopover `3–4` Tage | Konfigurierbar über `MIN_*` / `MAX_*` |
+| **Budgetgrenzen** | Top-Deal ≤ `750 €`, Maximum ≤ `800 €` | Konfigurierbar über `TOP_DEAL_PRICE_EUR` und `MAX_PRICE_EUR` |
+
+---
+
+## Flugdaten-Provider
+
+Alle Provider implementieren das gemeinsame Interface `BaseFlightProvider` ([`providers/base.py`](providers/base.py)) und werden über [`providers/factory.py`](providers/factory.py) instanziiert:
+
+| Provider (`FLIGHT_PROVIDER`) | Implementierung | API-Key erforderlich | Einsatzzweck |
+| :--- | :--- | :--- | :--- |
+| `direct` | [`DirectGoogleFlightsProvider`](providers/direct_google_flights.py) | Nein | Kostenloser Standard-Provider für produktive/CI-Läufe (direktes Google-Flights-HTML-/Aria-Parsing inkl. Consent-Handling) |
+| `serpapi` | [`SerpApiFlightsProvider`](providers/serpapi_flights.py) | Ja (`SERPAPI_KEY`) | Strukturierte Google-Flights-API über SerpApi |
+| `tequila` | [`KiwiTequilaProvider`](providers/kiwi_tequila.py) | Ja (`TEQUILA_API_KEY`) | Multi-City-Suche über die Kiwi.com Tequila API |
+| `mock` | [`MockFlightProvider`](providers/mock_provider.py) | Nein | Deterministische Offline-Simulation für lokale Entwicklung, Dry-Runs und Tests |
+
+---
+
+## Installation & Lokale Ausführung
+
+### Voraussetzungen
+- **Python 3.11+**
+- `pip`
+
+### Setup
 ```bash
+git clone https://github.com/Jannwoeh/FlightSearch.git
+cd FlightSearch
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
 cp .env.example .env
 ```
-Passe in `.env` den `FLIGHT_PROVIDER` (`serpapi` oder `mock`), deinen API-Key und dein Gmail-App-Passwort an.
 
-### 2. Testlauf durchführen (Dry-Run / Mock)
-Ein kompletter Testlauf ohne Live-API-Guthaben oder SMTP-Versand:
+### Offline-Testlauf (Dry-Run ohne Live-API & ohne E-Mail-Versand)
 ```bash
 python3 main.py --dry-run --provider mock --export-html report.html
 ```
-Öffne `report.html` im Browser, um das HTML-E-Mail-Design mit Flugkarten und Buchungslinks zu begutachten.
+Erzeugt eine lokale HTML-Vorschau (`report.html`, durch `.gitignore` vom Repository ausgeschlossen), ohne externe API-Kontingente zu verbrauchen oder E-Mails zu versenden.
 
-### 3. Scharfer Suchlauf
+### Produktiver Suchlauf
 ```bash
-python3 main.py --provider serpapi
+python3 main.py --provider direct
 ```
 
-### 4. Tests ausführen
-Verifiziere alle Filter (Nahost-Ausschluss, BKK-Verbot, Reisedauern, Open-Jaw):
+---
+
+## CLI-Referenz
+
+```bash
+python3 main.py [OPTIONEN]
+```
+
+| Flag | Beschreibung |
+| :--- | :--- |
+| `--provider {direct,serpapi,tequila,mock}` | Überschreibt `FLIGHT_PROVIDER` für den aktuellen Lauf |
+| `--dry-run` | Führt Suche & Report-Generierung ohne Live-SMTP-Versand aus |
+| `--force-email` | Versendet aktuelle Top-Deals unabhängig vom Benachrichtigungsstatus in SQLite |
+| `--export-html <PFAD>` | Speichert den generierten HTML-Report lokal (z. B. `report.html`) |
+| `--status` | Gibt die aktuell besten gespeicherten Deals aus SQLite aus und beendet |
+| `--no-cache` | Umgeht den SQLite-Suchcache und fragt alle Routen live ab |
+| `--clear-cache` | Leert die Cache-Tabelle in SQLite und beendet |
+| `--origins <IATA,...>` | Überschreibt Abflug-/Rückkehrflughäfen (z. B. `--origins FRA,MUC,STR`) |
+| `--exclude <IATA,...>` / `--exclude-airports` | Schließt einzelne Flughäfen oder Stopover-Hubs aus (z. B. `--exclude VIE,SZG`) |
+| `--step-days <N>` | Abtastschritt in Tagen für Abflugdaten (Standard: `3`) |
+| `--max-deals <N>` | Maximale Anzahl angezeigter/versendeter Top-Deals (Standard: `25`) |
+| `--log-level {DEBUG,INFO,WARNING,ERROR}` | Steuert die Logging-Ausgabe |
+
+---
+
+## Konfiguration (Umgebungsvariablen)
+
+Alle Konfigurationsoptionen sind in [`.env.example`](.env.example) dokumentiert. Zentrale Variablen:
+
+| Variable | Standard | Beschreibung |
+| :--- | :--- | :--- |
+| `FLIGHT_PROVIDER` | `mock` (CI: `direct`) | Aktiver Flugdaten-Provider (`direct`, `serpapi`, `tequila`, `mock`) |
+| `SERPAPI_KEY` / `TEQUILA_API_KEY` | *(leer)* | Optionale API-Keys für `serpapi` bzw. `tequila` |
+| `MAX_PRICE_EUR` / `TOP_DEAL_PRICE_EUR` | `800.0` / `750.0` | Preisgrenze für Deals und Zielpreis-Markierung |
+| `ORIGIN_AIRPORTS` | `FRA,MUC,STR,VIE,SZG` | Kommagetrennte Liste erlaubter Abflug-/Rückkehrflughäfen |
+| `ALLOWED_STOPOVER_HUBS` | `KUL,SIN,TPE,PEK,PKX,PVG,CAN,SZX,CTU,CKG,HKG` | Kommagetrennte Liste erlaubter Stopover-Ziele |
+| `EXCLUDE_AIRPORTS` | *(leer)* | Global ausgeschlossene IATA-Codes |
+| `SEARCH_DEPARTURE_STEP_DAYS` | `3` | Schrittweite in Tagen zur Reduktion von API-Anfragen |
+| `MAX_PARALLEL_WORKERS` | `8` | Anzahl paralleler Worker-Threads beim Prefetching |
+| `CACHE_TTL_HOURS` | `24` | Gültigkeitsdauer gecachter Flugabfragen in Stunden |
+| `SMTP_ENABLED` | `false` | Aktiviert den produktiven SMTP-E-Mail-Versand |
+| `SMTP_HOST` / `SMTP_PORT` | `smtp.gmail.com` / `587` | SMTP-Server und TLS-Port |
+| `SMTP_USER` / `SMTP_PASSWORD` | *(leer)* | SMTP-Zugangsdaten (für Gmail: 16-stelliges App-Passwort bei aktiver 2FA) |
+| `SMTP_TO` / `SMTP_FROM` | *(leer)* | Empfänger- und Absenderadresse |
+
+---
+
+## Automatisierung (GitHub Actions & Cron)
+
+### GitHub Actions (empfohlen)
+Der Workflow [`.github/workflows/flight_search.yml`](.github/workflows/flight_search.yml) führt bei jedem Lauf zuerst die Unit-Tests aus, startet danach die Suchpipeline, persistiert `flights.db` über `actions/cache` zwischen den Läufen und lädt den generierten HTML-Report als Build-Artifact (7 Tage Aufbewahrung) hoch.
+
+- **Zeitplan:** 2× täglich um `06:00 UTC` und `18:00 UTC` (`08:00` / `20:00` MESZ) sowie manuell via `workflow_dispatch` (inkl. optionaler Inputs `provider` und `dry_run`).
+- **Erforderliche Repository Secrets** (`Settings` → `Secrets and variables` → `Actions`):
+  - `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_TO` (optional `SMTP_FROM`, `SMTP_HOST`, `SMTP_PORT`)
+  - `SMTP_ENABLED` (`true`)
+  - Optional: `FLIGHT_PROVIDER` (Standard: `direct`), `SERPAPI_KEY`, `TEQUILA_API_KEY`, `MAX_PRICE_EUR`, `TOP_DEAL_PRICE_EUR`
+
+### Lokaler Cronjob (Linux / macOS)
+```cron
+0 8,20 * * * cd /pfad/zu/FlightSearch && /usr/bin/python3 main.py --provider direct >> logs/cron.log 2>&1
+```
+
+---
+
+## Projektstruktur
+
+```text
+FlightSearch/
+├── .github/workflows/
+│   └── flight_search.yml            # CI-Testlauf & 2x täglicher Cron-Workflow mit SQLite-Cache
+├── .env.example                     # Dokumentierte Konfigurationsvorlage (ohne Secrets)
+├── .gitignore                       # Ausschluss von .env, Datenbanken, Reports, Logs & Secrets
+├── AGENTS.md                        # Verbindliche Architektur-, Sicherheits- & Git-Richtlinien
+├── requirements.txt                 # Minimale Laufzeit- & Test-Abhängigkeiten
+├── main.py                          # Dünne CLI-Schicht (Argument-Parsing & Orchestrierung)
+├── config.py                        # SearchConfig-Dataclass, .env-Loader & Filterkonstanten
+├── database/
+│   ├── models.py                    # Datenmodelle (Itinerary, FlightLeg, FlightSegment)
+│   ├── db.py                        # SQLite-Persistenz, TTL-Cache & Preishistorie
+│   └── airport_names.py             # IATA-zu-Klartext-Mapping
+├── engine/
+│   ├── search_planner.py            # Generierung gültiger Datums-, Open-Jaw- & Hub-Kombinationen
+│   ├── filters.py                   # Nahost-, Stopover-, Dauer-, Datum- & Preisvalidatoren
+│   ├── search_engine.py             # Parallelisierte Suche, Cache-Lookup & Deal-Ranking
+│   └── deep_links.py                # Buchungs-Deep-Links (Google Flights, Kayak, Skyscanner)
+├── providers/
+│   ├── base.py                      # Abstrakte Provider-Basis (BaseFlightProvider)
+│   ├── factory.py                   # Provider-Factory mit Fallback-Logik
+│   ├── direct_google_flights.py     # Keyless Google-Flights-Parser
+│   ├── serpapi_flights.py           # SerpApi-Adapter
+│   ├── kiwi_tequila.py              # Kiwi-Tequila-Adapter
+│   └── mock_provider.py             # Offline-Mock-Provider
+├── notifier/
+│   ├── email_builder.py             # HTML- & Plain-Text-Template-Generierung
+│   └── mailer.py                    # TLS-gesicherter SMTP-Versand
+└── tests/
+    ├── test_filters.py              # Unit-Tests für Ausschluss-, Dauer- & Open-Jaw-Regeln
+    ├── test_database.py             # Unit-Tests für SQLite-Cache, Deduplizierung & Preisstürze
+    ├── test_engine.py               # Unit-Tests für Such-Engine, Parser & Deep-Links
+    └── test_notifier.py             # Unit-Tests für E-Mail-Rendering
+```
+
+---
+
+## Tests & Qualitätssicherung
+
+Die gesamte Unit-Testsuite läuft vollständig offline gegen isolierte Test-Datenbanken:
+
 ```bash
 python3 -m unittest discover tests
 ```
 
----
-
-## 🚀 2x täglich automatisieren
-
-### Methode A: Kostenlos & Serverlos via GitHub Actions (Empfohlen)
-
-Das Repository enthält eine vorgefertigte GitHub Actions Workflow-Datei: [`.github/workflows/flight_search.yml`](.github/workflows/flight_search.yml).
-
-1. Lade dieses Projekt in ein **privates GitHub Repository** hoch.
-2. Gehe in deinem GitHub-Repository auf:
-   `Settings` ➔ `Secrets and variables` ➔ `Actions` ➔ `New repository secret`.
-3. Lege folgende Secrets an:
-   - `SERPAPI_KEY` (Dein API-Key)
-   - `SMTP_USER` (`deine_email@gmail.com`)
-   - `SMTP_TO` (`deine_email@gmail.com`)
-   - `SMTP_PASSWORD` (Dein 16-stelliges Gmail App-Passwort)
-   - `SMTP_ENABLED` (`true`)
-   - `FLIGHT_PROVIDER` (`serpapi`)
-4. **Fertig!**
-   - Der Workflow läuft **jeden Tag um 08:00 Uhr und 20:00 Uhr deutscher Zeit** (06:00 & 18:00 UTC).
-   - Die SQLite-Datenbank (`flights.db`) wird über `actions/cache` zwischen den Läufen gespeichert, sodass du nur bei neuen Deals oder Preisstürzen benachrichtigt wirst!
-   - Über den Reiter **Actions** ➔ **Automated Flight Search** ➔ **Run workflow** kannst du die Suche jederzeit auch manuell per Knopfdruck starten.
+Weitere Richtlinien zu Architektur, Code-Konventionen und Feature-Branch-Workflow finden sich in [`AGENTS.md`](AGENTS.md).
 
 ---
 
-### Methode B: Lokaler Cronjob (Linux / macOS)
+## Sicherheit & Datenschutz
 
-Falls du die Pipeline auf einem Raspberry Pi, Heimserver oder Linux-Rechner laufen lassen möchtest:
-
-Öffne die Crontab:
-```bash
-crontab -e
-```
-Füge folgende Zeile für 08:00 Uhr und 20:00 Uhr ein:
-```cron
-0 8,20 * * * cd /pfad/zu/FlightSearch && /usr/bin/python3 main.py >> logs/cron.log 2>&1
-```
-
----
-
-## 🏗️ Architektur & Projektstruktur
-
-```
-FlightSearch/
-├── .env.example                     # Vorlage für Secrets & Einstellungen
-├── requirements.txt                 # Abhängigkeiten (Python 3.11+)
-├── main.py                          # CLI & Einstiegspunkt
-├── config.py                        # Konfiguration, Filterlisten & Datenklassen
-├── database/
-│   ├── models.py                    # Datenmodelle (Itinerary, FlightLeg, FlightSegment)
-│   └── db.py                        # SQLite-Manager, Cache & Deal-Historie
-├── engine/
-│   ├── filters.py                   # Strikte Nahost- & Stopover-Validatoren
-│   ├── search_planner.py            # Intelligente Kombination von Reisedaten & Hubs
-│   ├── search_engine.py             # Koordination & Cache-gestützte Ausführung
-│   └── deep_links.py                # Generierung von Google Flights/Kayak/Skyscanner-Links
-├── providers/
-│   ├── base.py                      # Abstrakte Provider-Schnittstelle
-│   ├── mock_provider.py             # Realistischer Offline-Simulator für Tests
-│   ├── serpapi_flights.py           # Live Google Flights Suche via SerpApi
-│   ├── kiwi_tequila.py              # Live Multi-City Suche via Kiwi Tequila
-│   └── factory.py                   # Provider-Instanziierung
-├── notifier/
-│   ├── email_builder.py             # Erstellung von responsivem HTML & Plaintext
-│   └── mailer.py                    # SMTP-Versand via Gmail mit TLS
-├── tests/                           # Vollständige Unit-Testsuite
-│   ├── test_filters.py              # Prüfung aller Ausschlussregeln
-│   ├── test_database.py             # Prüfung von Cache & Preisstürzen
-│   ├── test_engine.py               # Prüfung der Search Engine & Links
-│   └── test_notifier.py             # Prüfung des E-Mail-Renderings
-└── .github/workflows/
-    └── flight_search.yml            # 2x täglicher GitHub Actions Cronjob mit Caching
-```
+- Sensible Zugangsdaten (`SMTP_PASSWORD`, API-Keys, Tokens) dürfen ausschließlich in der lokal ignorierten `.env` oder in **GitHub Repository Secrets** hinterlegt werden.
+- Lokale Datenbanken (`*.db`, `*.sqlite*`), generierte HTML-Reports (`*report*.html`), Logs (`*.log`) und `.env*`-Dateien sind über [`.gitignore`](.gitignore) vom Commit ausgeschlossen.
