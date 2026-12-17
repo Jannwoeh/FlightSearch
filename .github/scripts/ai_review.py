@@ -13,7 +13,6 @@ import time
 import urllib.error
 import urllib.request
 
-COMMENT_MARKER = "<!-- flightsearch-ai-review -->"
 MAX_DIFF_CHARS = 60_000
 MAX_RETRIES = 10
 PRIMARY_ATTEMPTS = 3
@@ -208,44 +207,38 @@ def github_api_request(
         return json.loads(resp.read().decode("utf-8"))
 
 
-def upsert_pr_comment(
+def get_head_short_sha() -> str:
+    """Return the short commit hash of HEAD."""
+    try:
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+    except subprocess.SubprocessError:
+        return ""
+
+
+def post_pr_comment(
     repo: str,
     pr_number: str,
     token: str,
     review_markdown: str,
     used_model: str,
     primary_model: str,
+    commit_sha: str = "",
 ) -> None:
-    """Create or update a single marked AI review comment on the Pull Request."""
+    """Post a new AI review comment to the Pull Request timeline."""
     model_note = (
         f"`{used_model}`"
         if used_model == primary_model
         else f"`{used_model}` *(Fallback wegen Überlastung von `{primary_model}`)*"
     )
+    commit_note = f" · Commit `{commit_sha}`" if commit_sha else ""
     full_body = (
-        f"{COMMENT_MARKER}\n"
         f"## 🤖 Gemini AI Code Review\n"
-        f"_Modell: {model_note}_\n\n"
+        f"_Modell: {model_note}{commit_note}_\n\n"
         f"{review_markdown}\n"
     )
-    comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments?per_page=100"
-    comments = github_api_request(comments_url, token, method="GET")
-
-    existing_id = None
-    if isinstance(comments, list):
-        for comment in comments:
-            if COMMENT_MARKER in (comment.get("body") or ""):
-                existing_id = comment.get("id")
-                break
-
-    if existing_id:
-        patch_url = f"https://api.github.com/repos/{repo}/issues/comments/{existing_id}"
-        github_api_request(patch_url, token, method="PATCH", body={"body": full_body})
-        print(f"Updated existing AI review comment #{existing_id}.")
-    else:
-        post_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
-        github_api_request(post_url, token, method="POST", body={"body": full_body})
-        print(f"Posted new AI review comment on PR #{pr_number}.")
+    post_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
+    github_api_request(post_url, token, method="POST", body={"body": full_body})
+    print(f"Posted new AI review comment on PR #{pr_number}.")
 
 
 def main() -> int:
@@ -284,13 +277,14 @@ def main() -> int:
             agents_rules=agents_rules,
             fallback_model=fallback_model,
         )
-        upsert_pr_comment(
+        post_pr_comment(
             repo=repo,
             pr_number=pr_number,
             token=github_token,
             review_markdown=review_text,
             used_model=used_model,
             primary_model=model,
+            commit_sha=get_head_short_sha(),
         )
     except urllib.error.HTTPError as exc:
         error_body = exc.read().decode("utf-8", errors="replace")
