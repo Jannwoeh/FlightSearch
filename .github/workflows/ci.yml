@@ -1,0 +1,115 @@
+name: PR CI Pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-privacy:
+    name: Lint & Privacy Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ruff (CI only)
+        run: python -m pip install --upgrade ruff
+
+      - name: Run ruff critical checks
+        run: |
+          ruff check --select E9,F63,F7,F82 .
+          ruff check --exit-zero --statistics .
+
+      - name: Privacy & Secret Hygiene Check
+        run: |
+          python3 - << 'EOF'
+          import re
+          import subprocess
+          import sys
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          errors = []
+
+          forbidden_patterns = [
+              r"(^|/)\.env(\..+)?$",
+              r"\.(db|sqlite|sqlite3|pem|key|p12|pfx)$",
+              r"(^|/).*report.*\.html$",
+          ]
+          for path in tracked:
+              if path == ".env.example":
+                  continue
+              for pat in forbidden_patterns:
+                  if re.search(pat, path, re.IGNORECASE):
+                      errors.append(f"Forbidden file tracked in git: {path}")
+
+          secret_patterns = [
+              ("GitHub Classic PAT", r"ghp_[A-Za-z0-9]{20,}"),
+              ("GitHub Fine-Grained PAT", r"github_pat_[A-Za-z0-9_]{20,}"),
+              ("Google API Key", r"AIza[0-9A-Za-z\-_]{35}"),
+              ("OpenAI / Stripe Key", r"\bsk-[A-Za-z0-9]{20,}"),
+              ("Private Key Block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+              ("Hardcoded local home path", r"/home/(?!<user>)[a-zA-Z0-9._-]+/"),
+          ]
+
+          for path in tracked:
+              if path == ".github/workflows/ci.yml":
+                  continue
+              try:
+                  with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                      content = f.read()
+              except OSError:
+                  continue
+              for label, pat in secret_patterns:
+                  if re.search(pat, content):
+                      errors.append(f"Potential {label} detected in {path}")
+
+          if errors:
+              print("Privacy / Secret check FAILED:")
+              for err in errors:
+                  print(f"  - {err}")
+              sys.exit(1)
+
+          print(f"Privacy / Secret check PASSED ({len(tracked)} tracked files scanned).")
+          EOF
+
+  test-and-smoke:
+    name: Unit Tests & Dry-Run Smoke Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Unit Test Suite
+        run: python -m unittest discover -v tests
+
+      - name: Run Offline Dry-Run Smoke Test
+        env:
+          SQLITE_DB_PATH: /tmp/ci_smoke.db
+          SMTP_ENABLED: 'false'
+        run: |
+          python main.py --dry-run --provider mock --export-html /tmp/ci_report.html
+          test -s /tmp/ci_report.html
+          echo "Dry-run smoke test passed and generated non-empty HTML report."
