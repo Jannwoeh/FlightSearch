@@ -60,9 +60,10 @@ Der Kern bleibt eine **schlanke, wartungsarme Python-CLI- & GitHub-Actions-Pipel
   python3 main.py --dry-run --provider mock --export-html report.html
   ```
 
-### Minimale Dependencies
+### Minimale & aktuelle Dependencies (Keine Deprecated-Pakete)
 - `requirements.txt` schlank halten; Python-Standardbibliothek bevorzugen.
 - Keine schweren Frameworks oder zusätzlichen Pakete ohne kurze Begründung und ausdrückliche Rückfrage hinzufügen.
+- **Keine veralteten (`deprecated`) Pakete, Runtimes, Modell-IDs oder GitHub Actions verwenden:** Immer aktuelle, aktiv unterstützte Versionen einsetzen (z. B. Node-24-native GitHub Actions wie `actions/setup-python@v6`, `actions/cache@v5`, `actions/upload-artifact@v5`) und Deprecation-Warnungen in Logs/CI zeitnah beheben.
 
 ---
 
