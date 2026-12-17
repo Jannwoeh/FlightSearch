@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """
 Automated PR Code Reviewer powered by the Google Gemini API.
-Uses SSE streaming, low thinking latency, 10-attempt retry with backoff,
-and automatic fallback model handling — using only Python standard library.
+Loads review instructions from .github/review_prompt.md and structured output
+schema from .github/review_schema.json, uses SSE streaming, LOW thinking,
+10-attempt retry with backoff, and automatic fallback model handling —
+using only the Python standard library.
 """
 
 import json
@@ -12,6 +14,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+REVIEW_PROMPT_PATH = ".github/review_prompt.md"
+REVIEW_SCHEMA_PATH = ".github/review_schema.json"
 
 MAX_DIFF_CHARS = 60_000
 MAX_COMMENTS_CHARS = 12_000
@@ -35,27 +40,45 @@ def get_pr_diff(base_ref: str) -> str:
     return diff
 
 
-def load_agents_rules() -> str:
-    """Load AGENTS.md if available to enforce project-specific guidelines."""
-    if not os.path.exists("AGENTS.md"):
-        return ""
-    with open("AGENTS.md", "r", encoding="utf-8") as f:
-        return f.read()
+def load_text_file(path: str, fallback: str = "") -> str:
+    """Read a UTF-8 text file if it exists, otherwise return fallback."""
+    if not os.path.exists(path):
+        return fallback
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read().strip()
 
 
-def _stream_gemini_once(api_key: str, model: str, prompt: str) -> str:
+def load_review_schema(path: str = REVIEW_SCHEMA_PATH) -> dict | None:
+    """Load the Gemini responseSchema JSON file if present."""
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _stream_gemini_once(
+    api_key: str,
+    model: str,
+    prompt: str,
+    response_schema: dict | None = None,
+) -> str:
     """Execute a single SSE-streaming Gemini generateContent call."""
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{model}:streamGenerateContent?alt=sse"
     )
+    generation_config: dict = {
+        "temperature": 0.2,
+        "maxOutputTokens": 2048,
+        "thinkingConfig": {"thinkingLevel": "LOW"},
+    }
+    if response_schema:
+        generation_config["responseMimeType"] = "application/json"
+        generation_config["responseSchema"] = response_schema
+
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 2048,
-            "thinkingConfig": {"thinkingLevel": "LOW"},
-        },
+        "generationConfig": generation_config,
     }
     req = urllib.request.Request(
         url,
@@ -67,7 +90,7 @@ def _stream_gemini_once(api_key: str, model: str, prompt: str) -> str:
         method="POST",
     )
 
-    chunks = []
+    chunks: list[str] = []
     with urllib.request.urlopen(req, timeout=STREAM_CHUNK_TIMEOUT_SECONDS) as resp:
         for raw_line in resp:
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -97,21 +120,27 @@ def call_gemini_review(
     pr_title: str,
     diff: str,
     agents_rules: str,
+    review_instructions: str = "",
+    response_schema: dict | None = None,
     previous_comments: str = "",
     fallback_model: str = "gemini-3.5-flash-lite",
 ) -> tuple[str, str]:
     """
-    Send the PR diff, prior review comments, and project rules to the Gemini REST API
-    with SSE streaming, up to MAX_RETRIES attempts, and automatic fallback when the
-    primary model is overloaded. Returns (review_text, used_model).
+    Send the PR diff, prior review comments, review instructions, and project rules
+    to the Gemini REST API with SSE streaming, up to MAX_RETRIES attempts, and
+    automatic fallback when the primary model is overloaded.
+    Returns (raw_response_text, used_model).
     """
+    instructions_block = (
+        review_instructions
+        or "Du bist ein Senior-Python-Entwickler und Security-Reviewer. Prüfe den Diff streng nach AGENTS.md auf Deutsch."
+    )
     comments_section = (
         f"\n## Bisherige PR- & Review-Kommentare\n{previous_comments}\n"
         if previous_comments.strip()
         else "\n## Bisherige PR- & Review-Kommentare\nKeine bisherigen Kommentare vorhanden.\n"
     )
-    prompt = f"""Du bist ein erfahrener Senior-Python-Entwickler und Security-Reviewer für das Repository FlightSearch.
-Prüfe den folgenden Pull-Request-Diff streng anhand der Projektregeln aus AGENTS.md.
+    prompt = f"""{instructions_block}
 
 ## Projektregeln (AGENTS.md)
 {agents_rules or "Keine AGENTS.md gefunden."}
@@ -123,16 +152,6 @@ Prüfe den folgenden Pull-Request-Diff streng anhand der Projektregeln aus AGENT
 ```diff
 {diff}
 ```
-
-## Deine Aufgabe
-Erstelle ein präzises, technisches Code-Review auf Deutsch mit exakt diesen Abschnitten:
-1. **Zusammenfassung** (1–2 Sätze zu den Änderungen)
-2. **Prüfung bisheriger Kommentare** (falls bisherige PR-/Review-Kommentare vorhanden sind: prüfe explizit, ob die angemerkt Punkte im aktuellen Diff umgesetzt wurden, und markiere sie als erledigt oder noch offen; falls keine Kommentare vorhanden waren, kurz bestätigen)
-3. **Kritische Punkte (Bugs, Sicherheit, Datenschutz)** (nur echte Probleme nennen; falls keine vorliegen, explizit mit `✅ Keine kritischen Probleme gefunden.` bestätigen)
-4. **Verbesserungsvorschläge (Architektur, Tests, Code-Qualität)** (kurze, konkrete Stichpunkte mit Dateinamen; falls alles sauber umgesetzt ist, explizit mit `✅ Alles sauber umgesetzt – keine weiteren Änderungen nötig.` bestätigen)
-5. **Fazit** (genau eine Zeile: `✅ Bereit zum Merge`, `⚠️ Kleine Anpassungen empfohlen` oder `❌ Änderungen erforderlich`)
-
-Halte dich kurz, konkret und konstruktiv. Wiederhole keinen unveränderten Code.
 """
 
     for attempt in range(1, MAX_RETRIES + 1):
@@ -155,7 +174,12 @@ Halte dich kurz, konkret und konstruktiv. Wiederhole keinen unveränderten Code.
                 f"Calling Gemini API ({active_model}, attempt {attempt}/{MAX_RETRIES})...",
                 flush=True,
             )
-            text = _stream_gemini_once(api_key=api_key, model=active_model, prompt=prompt)
+            text = _stream_gemini_once(
+                api_key=api_key,
+                model=active_model,
+                prompt=prompt,
+                response_schema=response_schema,
+            )
             elapsed = time.monotonic() - started
             print(
                 f"Gemini review generated by '{active_model}' in {elapsed:.1f}s.",
@@ -190,6 +214,74 @@ Halte dich kurz, konkret und konstruktiv. Wiederhole keinen unveränderten Code.
             time.sleep(delay)
 
     raise RuntimeError("Exhausted all Gemini API retry attempts.")
+
+
+def render_structured_review(raw_response: str) -> tuple[str, str]:
+    """
+    Parse a schema-conforming JSON review into (status_banner, markdown_body).
+    Falls back gracefully to raw text if the response is not JSON.
+    """
+    try:
+        parsed = json.loads(raw_response)
+        if not isinstance(parsed, dict) or "verdict" not in parsed:
+            raise ValueError("Missing verdict field")
+    except (json.JSONDecodeError, ValueError):
+        return "", raw_response
+
+    verdict = parsed.get("verdict", "WARN")
+    summary = parsed.get("summary", "").strip()
+    prev_checks = parsed.get("previous_comments_check") or []
+    critical = parsed.get("critical_issues") or []
+    suggestions = parsed.get("suggestions") or []
+
+    banner_map = {
+        "APPROVE": "> [!TIP]\n> **Alles sieht gut aus – Bereit zum Merge!**\n\n",
+        "WARN": "> [!NOTE]\n> **Kleine Anpassungen empfohlen**\n\n",
+        "CHANGES_REQUESTED": "> [!CAUTION]\n> **Änderungen vor dem Merge erforderlich**\n\n",
+    }
+    verdict_text_map = {
+        "APPROVE": "✅ Bereit zum Merge",
+        "WARN": "⚠️ Kleine Anpassungen empfohlen",
+        "CHANGES_REQUESTED": "❌ Änderungen erforderlich",
+    }
+    status_icon = {"RESOLVED": "✅ Erledigt", "OPEN": "⏳ Noch offen", "INFO": "ℹ️ Hinweis"}
+
+    lines: list[str] = [
+        "1. **Zusammenfassung**",
+        summary or "Keine Zusammenfassung angegeben.",
+        "",
+        "2. **Prüfung bisheriger Kommentare**",
+    ]
+    if prev_checks:
+        for item in prev_checks:
+            icon = status_icon.get(item.get("status", "INFO"), "ℹ️ Hinweis")
+            lines.append(f"- **{icon}:** {item.get('note', '').strip()}")
+    else:
+        lines.append("- ✅ Keine offenen Punkte aus früheren Kommentaren.")
+
+    lines.extend(["", "3. **Kritische Punkte (Bugs, Sicherheit, Datenschutz)**"])
+    if critical:
+        for item in critical:
+            fname = item.get("file", "general")
+            lines.append(f"- **`{fname}`:** {item.get('description', '').strip()}")
+    else:
+        lines.append("- ✅ Keine kritischen Probleme gefunden.")
+
+    lines.extend(["", "4. **Verbesserungsvorschläge (Architektur, Tests, Code-Qualität)**"])
+    if suggestions:
+        for item in suggestions:
+            fname = item.get("file", "general")
+            lines.append(f"- **`{fname}`:** {item.get('description', '').strip()}")
+    else:
+        lines.append("- ✅ Alles sauber umgesetzt – keine weiteren Änderungen nötig.")
+
+    lines.extend([
+        "",
+        "5. **Fazit**",
+        verdict_text_map.get(verdict, "⚠️ Kleine Anpassungen empfohlen"),
+    ])
+
+    return banner_map.get(verdict, ""), "\n".join(lines)
 
 
 def github_api_request(
@@ -273,22 +365,11 @@ def get_head_short_sha() -> str:
         return ""
 
 
-def _build_status_banner(review_markdown: str) -> str:
-    """Return a prominent GitHub callout banner matching the review verdict."""
-    if "❌ Änderungen erforderlich" in review_markdown:
-        return "> [!CAUTION]\n> **Änderungen vor dem Merge erforderlich**\n\n"
-    if "⚠️ Kleine Anpassungen empfohlen" in review_markdown:
-        return "> [!NOTE]\n> **Kleine Anpassungen empfohlen**\n\n"
-    if "✅ Bereit zum Merge" in review_markdown:
-        return "> [!TIP]\n> **Alles sieht gut aus – Bereit zum Merge!**\n\n"
-    return ""
-
-
 def post_pr_comment(
     repo: str,
     pr_number: str,
     token: str,
-    review_markdown: str,
+    raw_review_response: str,
     used_model: str,
     primary_model: str,
     commit_sha: str = "",
@@ -300,7 +381,7 @@ def post_pr_comment(
         else f"`{used_model}` *(Fallback wegen Überlastung von `{primary_model}`)*"
     )
     commit_note = f" · Commit `{commit_sha}`" if commit_sha else ""
-    banner = _build_status_banner(review_markdown)
+    banner, review_markdown = render_structured_review(raw_review_response)
     full_body = (
         f"## 🤖 Gemini AI Code Review\n"
         f"_Modell: {model_note}{commit_note}_\n\n"
@@ -338,17 +419,22 @@ def main() -> int:
         print("Empty PR diff; nothing to review.")
         return 0
 
-    agents_rules = load_agents_rules()
+    agents_rules = load_text_file("AGENTS.md")
+    review_instructions = load_text_file(REVIEW_PROMPT_PATH)
+    response_schema = load_review_schema(REVIEW_SCHEMA_PATH)
     previous_comments = fetch_pr_comments(repo=repo, pr_number=pr_number, token=github_token)
     if previous_comments:
         print(f"Loaded {len(previous_comments)} chars of previous PR/review comments.", flush=True)
+
     try:
-        review_text, used_model = call_gemini_review(
+        raw_response, used_model = call_gemini_review(
             api_key=api_key,
             model=model,
             pr_title=pr_title,
             diff=diff,
             agents_rules=agents_rules,
+            review_instructions=review_instructions,
+            response_schema=response_schema,
             previous_comments=previous_comments,
             fallback_model=fallback_model,
         )
@@ -356,7 +442,7 @@ def main() -> int:
             repo=repo,
             pr_number=pr_number,
             token=github_token,
-            review_markdown=review_text,
+            raw_review_response=raw_response,
             used_model=used_model,
             primary_model=model,
             commit_sha=get_head_short_sha(),
