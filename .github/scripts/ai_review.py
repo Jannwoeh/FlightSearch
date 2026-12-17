@@ -120,9 +120,9 @@ Prüfe den folgenden Pull-Request-Diff streng anhand der Projektregeln aus AGENT
 ## Deine Aufgabe
 Erstelle ein präzises, technisches Code-Review auf Deutsch mit exakt diesen Abschnitten:
 1. **Zusammenfassung** (1–2 Sätze zu den Änderungen)
-2. **Kritische Punkte (Bugs, Sicherheit, Datenschutz)** (nur echte Probleme nennen; falls keine vorliegen, kurz bestätigen)
-3. **Verbesserungsvorschläge (Architektur, Tests, Code-Qualität)** (kurze, konkrete Stichpunkte mit Dateinamen)
-4. **Fazit** (eine Zeile: `✅ Bereit zum Merge`, `⚠️ Kleine Anpassungen empfohlen` oder `❌ Änderungen erforderlich`)
+2. **Kritische Punkte (Bugs, Sicherheit, Datenschutz)** (nur echte Probleme nennen; falls keine vorliegen, explizit mit `✅ Keine kritischen Probleme gefunden.` bestätigen)
+3. **Verbesserungsvorschläge (Architektur, Tests, Code-Qualität)** (kurze, konkrete Stichpunkte mit Dateinamen; falls alles sauber umgesetzt ist, explizit mit `✅ Alles sauber umgesetzt – keine weiteren Änderungen nötig.` bestätigen)
+4. **Fazit** (genau eine Zeile: `✅ Bereit zum Merge`, `⚠️ Kleine Anpassungen empfohlen` oder `❌ Änderungen erforderlich`)
 
 Halte dich kurz, konkret und konstruktiv. Wiederhole keinen unveränderten Code.
 """
@@ -215,6 +215,17 @@ def get_head_short_sha() -> str:
         return ""
 
 
+def _build_status_banner(review_markdown: str) -> str:
+    """Return a prominent GitHub callout banner matching the review verdict."""
+    if "❌ Änderungen erforderlich" in review_markdown:
+        return "> [!CAUTION]\n> **Änderungen vor dem Merge erforderlich**\n\n"
+    if "⚠️ Kleine Anpassungen empfohlen" in review_markdown:
+        return "> [!NOTE]\n> **Kleine Anpassungen empfohlen**\n\n"
+    if "✅ Bereit zum Merge" in review_markdown:
+        return "> [!TIP]\n> **Alles sieht gut aus – Bereit zum Merge!**\n\n"
+    return ""
+
+
 def post_pr_comment(
     repo: str,
     pr_number: str,
@@ -231,9 +242,11 @@ def post_pr_comment(
         else f"`{used_model}` *(Fallback wegen Überlastung von `{primary_model}`)*"
     )
     commit_note = f" · Commit `{commit_sha}`" if commit_sha else ""
+    banner = _build_status_banner(review_markdown)
     full_body = (
         f"## 🤖 Gemini AI Code Review\n"
         f"_Modell: {model_note}{commit_note}_\n\n"
+        f"{banner}"
         f"{review_markdown}\n"
     )
     post_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
