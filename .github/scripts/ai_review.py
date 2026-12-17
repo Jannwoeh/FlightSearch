@@ -153,7 +153,7 @@ def main() -> int:
     pr_number = os.getenv("PR_NUMBER", "").strip()
     pr_title = os.getenv("PR_TITLE", "").strip()
     base_ref = os.getenv("BASE_REF", "main").strip()
-    model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    model = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip()
 
     if not all([github_token, repo, pr_number]):
         print("Missing required GitHub Actions environment variables.", file=sys.stderr)
