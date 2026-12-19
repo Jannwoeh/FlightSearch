@@ -122,6 +122,7 @@ python3 main.py [OPTIONEN]
 | `--no-cache` | Umgeht den SQLite-Suchcache und fragt alle Routen live ab |
 | `--clear-cache` | Leert die Cache-Tabelle in SQLite und beendet |
 | `--origins <IATA,...>` | Überschreibt Abflug-/Rückkehrflughäfen (z. B. `--origins FRA,MUC,STR`) |
+| `--destinations <IATA,...>` | Überschreibt Zielflughäfen (z. B. `--destinations HAN,SGN` oder `--destinations NRT,KIX,FUK`) |
 | `--exclude <IATA,...>` / `--exclude-airports` | Schließt einzelne Flughäfen oder Stopover-Hubs aus (z. B. `--exclude VIE,SZG`) |
 | `--step-days <N>` | Abtastschritt in Tagen für Abflugdaten (Standard: `3`) |
 | `--max-deals <N>` | Maximale Anzahl angezeigter/versendeter Top-Deals (Standard: `25`) |
@@ -138,8 +139,12 @@ Alle Konfigurationsoptionen sind in [`.env.example`](.env.example) dokumentiert.
 | `FLIGHT_PROVIDER` | `mock` (CI: `direct`) | Aktiver Flugdaten-Provider (`direct`, `serpapi`, `tequila`, `mock`) |
 | `SERPAPI_KEY` / `TEQUILA_API_KEY` | *(leer)* | Optionale API-Keys für `serpapi` bzw. `tequila` |
 | `MAX_PRICE_EUR` / `TOP_DEAL_PRICE_EUR` | `800.0` / `750.0` | Preisgrenze für Deals und Zielpreis-Markierung |
-| `ORIGIN_AIRPORTS` | `FRA,MUC,STR,VIE,SZG` | Kommagetrennte Liste erlaubter Abflug-/Rückkehrflughäfen |
+| `ORIGIN_AIRPORTS` | `FRA,MUC,STR,VIE,SZG` | Kommagetrennte Liste erlaubter Abflugflughäfen |
+| `RETURN_AIRPORTS` | *(leer = `ORIGIN_AIRPORTS`)* | Optionale separate Liste erlaubter Rückkehrflughäfen |
+| `DESTINATION_AIRPORTS` | `HAN,SGN` | Kommagetrennte Zielflughäfen (1 = Round-Trip, ≥ 2 = Open-Jaw / beliebig) |
+| `REQUIRE_DESTINATION_OPEN_JAW` | `true` | Erzwingt bei ≥ 2 Zielflughäfen `Einreise ≠ Ausreise` |
 | `ALLOWED_STOPOVER_HUBS` | `KUL,SIN,TPE,PEK,PKX,PVG,CAN,SZX,CTU,CKG,HKG` | Kommagetrennte Liste erlaubter Stopover-Ziele |
+| `MAX_RETURN_AIRPORTS_PER_ORIGIN` | `0` *(unbegrenzt)* | Optionales Limit für getestete Rückkehrflughäfen pro Abflughafen |
 | `EXCLUDE_AIRPORTS` | *(leer)* | Global ausgeschlossene IATA-Codes |
 | `SEARCH_DEPARTURE_STEP_DAYS` | `3` | Schrittweite in Tagen zur Reduktion von API-Anfragen |
 | `MAX_PARALLEL_WORKERS` | `8` | Anzahl paralleler Worker-Threads beim Prefetching |

@@ -1,13 +1,16 @@
 """
-Search Planner for Multi-City Vietnam & Asian Stopover trips.
-Generates all valid flight date and route slice combinations according to hard requirements.
+Modular, airport-agnostic Search Planner for Multi-City & Open-Jaw trips.
+Generates valid flight date and route slice combinations for any number and
+combination of configured origin, return, destination, and stopover airports.
 """
 
 from dataclasses import dataclass
-from datetime import date, timedelta
-from typing import List, Tuple, Generator
+from datetime import timedelta
+from typing import List, Tuple
 
 from config import config, SearchConfig
+
+LegSpec = Tuple[str, str, str]  # (origin_iata, destination_iata, iso_date)
 
 
 @dataclass
@@ -18,119 +21,133 @@ class SearchPlanItem:
     stopover_hub: str
     vietnam_entry: str
     vietnam_exit: str
-    outbound_date: str          # Leg 1 departure date (Europe)
-    leg2_date: str              # Leg 2 departure date
-    leg3_date: str              # Leg 3 departure date
+    outbound_date: str  # Leg 1 departure date
+    leg2_date: str      # Leg 2 departure date
+    leg3_date: str      # Leg 3 departure date
     vietnam_days: int
     stopover_days: int
+
+    def leg_specs(self) -> Tuple[LegSpec, LegSpec, LegSpec]:
+        """Return (leg1, leg2, leg3) as (origin, destination, date) tuples."""
+        if self.pattern == "STOPOVER_OUTBOUND":
+            return (
+                (self.origin, self.stopover_hub, self.outbound_date),
+                (self.stopover_hub, self.vietnam_entry, self.leg2_date),
+                (self.vietnam_exit, self.return_airport, self.leg3_date),
+            )
+        return (
+            (self.origin, self.vietnam_entry, self.outbound_date),
+            (self.vietnam_exit, self.stopover_hub, self.leg2_date),
+            (self.stopover_hub, self.return_airport, self.leg3_date),
+        )
 
 
 class SearchPlanner:
     def __init__(self, cfg: SearchConfig = config):
         self.cfg = cfg
 
+    def _return_candidates_for_origin(self, origin: str) -> List[str]:
+        """Build ordered return airport candidates for a given origin airport."""
+        effective_returns = [a.strip().upper() for a in self.cfg.effective_return_airports if a.strip()]
+        candidates: List[str] = []
+        if origin in effective_returns:
+            candidates.append(origin)
+        for apt in effective_returns:
+            if apt not in candidates:
+                candidates.append(apt)
+
+        cap = self.cfg.max_return_airports_per_origin
+        if cap > 0:
+            return candidates[:cap]
+        return candidates
+
     def generate_plan(self) -> List[SearchPlanItem]:
         """
-        Generates candidate search parameter sets that satisfy:
-        - Outbound in August 2027
-        - Vietnam stay 12-14 days
-        - Stopover stay 3-4 days
-        - Return arrival <= 2027-08-29
-        - Open-jaw Vietnam (HAN->SGN or SGN->HAN)
+        Generates candidate search parameter sets dynamically from SearchConfig,
+        independent of specific airports or the number of configured airports.
         """
         plan: List[SearchPlanItem] = []
 
-        vietnam_directions = [
-            ("HAN", "SGN"),
-            ("SGN", "HAN"),
+        origins = [a.strip().upper() for a in self.cfg.origin_airports if a.strip()]
+        destination_pairs = self.cfg.destination_pairs
+        stopover_hubs = [
+            h.strip().upper()
+            for h in self.cfg.allowed_stopover_hubs
+            if h.strip() and h.strip().upper() not in self.cfg.forbidden_stopover_airports
         ]
 
-        # Stride through August 2027
+        if not origins or not destination_pairs or not stopover_hubs:
+            return plan
+
         current_date = self.cfg.outbound_start_date
         step = max(1, self.cfg.departure_step_days)
 
         while current_date <= self.cfg.outbound_end_date:
-            outbound_str = current_date.isoformat()
+            for origin in origins:
+                return_candidates = self._return_candidates_for_origin(origin)
+                if not return_candidates:
+                    continue
 
-            # Iterate over origins
-            for origin in self.cfg.origin_airports:
-                # Return airport can be same or another South Germany airport
-                # We test same origin, plus alternate high-volume hubs (MUC, FRA, STR)
-                return_candidates = [origin]
-                for alt in self.cfg.origin_airports:
-                    if alt != origin and alt not in return_candidates:
-                        # Add top alternatives
-                        return_candidates.append(alt)
+                for stopover_hub in stopover_hubs:
+                    if stopover_hub == origin:
+                        continue
 
-                for stopover_hub in self.cfg.allowed_stopover_hubs:
-                    for vn_entry, vn_exit in vietnam_directions:
-                        for vn_days in range(self.cfg.min_vietnam_days, self.cfg.max_vietnam_days + 1):
+                    for dest_entry, dest_exit in destination_pairs:
+                        if stopover_hub in (dest_entry, dest_exit):
+                            continue
+
+                        for stay_days in range(self.cfg.min_vietnam_days, self.cfg.max_vietnam_days + 1):
                             for stopover_days in range(self.cfg.min_stopover_days, self.cfg.max_stopover_days + 1):
-
-                                # ----------------------------------------------
-                                # Pattern 1: STOPOVER_OUTBOUND (Europe -> Hub -> VN -> Europe)
-                                # ----------------------------------------------
-                                # Leg 1 departs Europe on Day 0, lands Hub on Day 1
-                                # Stopover stay: stopover_days in Hub
-                                # Leg 2 departs Hub on Day 1 + stopover_days, lands Vietnam
-                                # Vietnam stay: vn_days in Vietnam
-                                # Leg 3 departs Vietnam on Day 1 + stopover_days + vn_days
-                                # Lands Europe on Day 2 + stopover_days + vn_days
+                                # Pattern 1: STOPOVER_OUTBOUND (Origin -> Hub -> Dest -> Return)
                                 leg1_dep = current_date
                                 hub_arr = leg1_dep + timedelta(days=1)
                                 leg2_dep = hub_arr + timedelta(days=stopover_days)
-                                vn_arr = leg2_dep  # Intra-Asia arrives same day or next
-                                leg3_dep = vn_arr + timedelta(days=vn_days)
+                                leg3_dep = leg2_dep + timedelta(days=stay_days)
                                 return_arr = leg3_dep + timedelta(days=1)
 
                                 if return_arr <= self.cfg.latest_return_arrival_date:
-                                    for ret_apt in return_candidates[:2]:  # Keep top return options
+                                    for ret_apt in return_candidates:
+                                        if ret_apt == stopover_hub:
+                                            continue
                                         plan.append(
                                             SearchPlanItem(
                                                 pattern="STOPOVER_OUTBOUND",
                                                 origin=origin,
                                                 return_airport=ret_apt,
                                                 stopover_hub=stopover_hub,
-                                                vietnam_entry=vn_entry,
-                                                vietnam_exit=vn_exit,
+                                                vietnam_entry=dest_entry,
+                                                vietnam_exit=dest_exit,
                                                 outbound_date=leg1_dep.isoformat(),
                                                 leg2_date=leg2_dep.isoformat(),
                                                 leg3_date=leg3_dep.isoformat(),
-                                                vietnam_days=vn_days,
+                                                vietnam_days=stay_days,
                                                 stopover_days=stopover_days,
                                             )
                                         )
 
-                                # ----------------------------------------------
-                                # Pattern 2: STOPOVER_INBOUND (Europe -> VN -> Hub -> Europe)
-                                # ----------------------------------------------
-                                # Leg 1 departs Europe on Day 0, lands Vietnam on Day 1
-                                # Vietnam stay: vn_days in Vietnam
-                                # Leg 2 departs Vietnam on Day 1 + vn_days, lands Hub
-                                # Stopover stay: stopover_days in Hub
-                                # Leg 3 departs Hub on Day 1 + vn_days + stopover_days
-                                # Lands Europe on Day 2 + vn_days + stopover_days
+                                # Pattern 2: STOPOVER_INBOUND (Origin -> Dest -> Hub -> Return)
                                 leg1_dep_in = current_date
-                                vn_arr_in = leg1_dep_in + timedelta(days=1)
-                                leg2_dep_in = vn_arr_in + timedelta(days=vn_days)
-                                hub_arr_in = leg2_dep_in
-                                leg3_dep_in = hub_arr_in + timedelta(days=stopover_days)
+                                dest_arr_in = leg1_dep_in + timedelta(days=1)
+                                leg2_dep_in = dest_arr_in + timedelta(days=stay_days)
+                                leg3_dep_in = leg2_dep_in + timedelta(days=stopover_days)
                                 return_arr_in = leg3_dep_in + timedelta(days=1)
 
                                 if return_arr_in <= self.cfg.latest_return_arrival_date:
-                                    for ret_apt in return_candidates[:2]:
+                                    for ret_apt in return_candidates:
+                                        if ret_apt == stopover_hub:
+                                            continue
                                         plan.append(
                                             SearchPlanItem(
                                                 pattern="STOPOVER_INBOUND",
                                                 origin=origin,
                                                 return_airport=ret_apt,
                                                 stopover_hub=stopover_hub,
-                                                vietnam_entry=vn_entry,
-                                                vietnam_exit=vn_exit,
+                                                vietnam_entry=dest_entry,
+                                                vietnam_exit=dest_exit,
                                                 outbound_date=leg1_dep_in.isoformat(),
                                                 leg2_date=leg2_dep_in.isoformat(),
                                                 leg3_date=leg3_dep_in.isoformat(),
-                                                vietnam_days=vn_days,
+                                                vietnam_days=stay_days,
                                                 stopover_days=stopover_days,
                                             )
                                         )

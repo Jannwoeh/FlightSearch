@@ -94,6 +94,112 @@ class TestEngineAndPlanner(unittest.TestCase):
             self.assertIn((deal.vietnam_entry, deal.vietnam_exit), [("HAN", "SGN"), ("SGN", "HAN")])
             self.assertLessEqual(date.fromisoformat(deal.return_arrival_date), cfg.latest_return_arrival_date)
 
+    def test_planner_and_engine_airport_agnostic_single_and_multi_destinations(self):
+        # 1 destination airport -> round-trip works without HAN/SGN
+        cfg_single = SearchConfig(
+            flight_provider="mock",
+            origin_airports=["BER"],
+            return_airports=["ZRH", "BSL", "GVA"],
+            destination_airports=["NRT"],
+            allowed_stopover_hubs=["ICN"],
+            departure_step_days=15,
+            min_vietnam_days=12,
+            max_vietnam_days=12,
+            min_stopover_days=3,
+            max_stopover_days=3,
+            sqlite_db_path=self.temp_file.name,
+            max_price_eur=900.0,
+        )
+        plan_single = SearchPlanner(cfg_single).generate_plan()
+        self.assertGreater(len(plan_single), 0)
+        self.assertEqual({p.return_airport for p in plan_single}, {"ZRH", "BSL", "GVA"})
+        self.assertEqual({(p.vietnam_entry, p.vietnam_exit) for p in plan_single}, {("NRT", "NRT")})
+
+        engine = SearchEngine(cfg=cfg_single, db=self.db, provider=MockFlightProvider())
+        deals, _ = engine.execute_search(max_deals=10)
+        self.assertGreater(len(deals), 0)
+        for deal in deals:
+            self.assertEqual(deal.origin, "BER")
+            self.assertIn(deal.return_airport, ["ZRH", "BSL", "GVA"])
+            self.assertEqual((deal.vietnam_entry, deal.vietnam_exit), ("NRT", "NRT"))
+            self.assertEqual(deal.stopover_hub, "ICN")
+
+        # 3 destination airports with open-jaw -> all 6 directed (a != b) pairs
+        cfg_three = SearchConfig(
+            origin_airports=["HAM"],
+            destination_airports=["NRT", "KIX", "FUK"],
+            allowed_stopover_hubs=["TPE"],
+            require_destination_open_jaw=True,
+            departure_step_days=15,
+            min_vietnam_days=12,
+            max_vietnam_days=12,
+            min_stopover_days=3,
+            max_stopover_days=3,
+        )
+        plan_three = SearchPlanner(cfg_three).generate_plan()
+        pairs = {(p.vietnam_entry, p.vietnam_exit) for p in plan_three}
+        self.assertEqual(len(pairs), 6)
+        self.assertTrue(all(a != b for a, b in pairs))
+
+    def test_two_stage_pruning_skips_leg2_when_outer_legs_exceed_budget(self):
+        from database.models import FlightLeg, FlightSegment
+        from providers.base import FlightProvider
+
+        class CountingExpensiveProvider(FlightProvider):
+            def __init__(self):
+                self.queried = []
+
+            def search_multi_city(self, legs):
+                return []
+
+            def search_leg(self, origin: str, destination: str, travel_date: str):
+                self.queried.append((origin, destination, travel_date))
+                seg = FlightSegment(
+                    airline_code="LH",
+                    airline_name="Lufthansa",
+                    flight_number="LH100",
+                    departure_airport=origin,
+                    arrival_airport=destination,
+                    departure_time=f"{travel_date}T10:00:00",
+                    arrival_time=f"{travel_date}T18:00:00",
+                    duration_minutes=480,
+                    layover_airports=[],
+                )
+                return [
+                    FlightLeg(
+                        origin=origin,
+                        destination=destination,
+                        departure_date=travel_date,
+                        arrival_date=travel_date,
+                        departure_time=f"{travel_date}T10:00:00",
+                        arrival_time=f"{travel_date}T18:00:00",
+                        price=500.0,  # Leg 1 + Leg 3 = 1000 EUR > 800 EUR budget
+                        segments=[seg],
+                    )
+                ]
+
+        cfg = SearchConfig(
+            origin_airports=["MUC"],
+            destination_airports=["NRT"],
+            allowed_stopover_hubs=["TPE"],
+            departure_step_days=30,
+            min_vietnam_days=12,
+            max_vietnam_days=12,
+            min_stopover_days=3,
+            max_stopover_days=3,
+            max_price_eur=800.0,
+            sqlite_db_path=self.temp_file.name,
+        )
+        provider = CountingExpensiveProvider()
+        engine = SearchEngine(cfg=cfg, db=self.db, provider=provider, no_cache=True)
+        deals, _ = engine.execute_search()
+
+        self.assertEqual(deals, [])
+        self.assertGreater(len(provider.queried), 0)
+        # Leg 2 routes (TPE->NRT or NRT->TPE) must NEVER have been queried!
+        leg2_queries = [q for q in provider.queried if {q[0], q[1]} == {"TPE", "NRT"}]
+        self.assertEqual(leg2_queries, [])
+
 
 if __name__ == "__main__":
     unittest.main()

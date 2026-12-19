@@ -38,7 +38,8 @@ def show_database_status(db: Database, cfg: Optional[SearchConfig] = None) -> No
     # Filter to matching origin & return airports
     deals = [
         d for d in all_deals
-        if d['origin'] in active_cfg.origin_airports and d['return_airport'] in active_cfg.origin_airports
+        if d['origin'] in active_cfg.origin_airports
+        and d['return_airport'] in active_cfg.effective_return_airports
     ][:10]
 
     print("\n" + "=" * 80)
@@ -147,6 +148,12 @@ def main() -> int:
         help="Comma-separated list of origin/return airports to use (e.g. --origins FRA,MUC,STR,SZG)",
     )
     parser.add_argument(
+        "--destinations",
+        type=str,
+        default=None,
+        help="Comma-separated list of destination airports to use (e.g. --destinations HAN,SGN or --destinations NRT,KIX,FUK)",
+    )
+    parser.add_argument(
         "--exclude-airports",
         "--exclude",
         dest="exclude_airports",
@@ -172,9 +179,13 @@ def main() -> int:
         cfg.departure_step_days = args.step_days
     if args.origins:
         cfg.origin_airports = [a.strip().upper() for a in args.origins.split(",") if a.strip()]
+    if args.destinations:
+        cfg.destination_airports = [a.strip().upper() for a in args.destinations.split(",") if a.strip()]
     if args.exclude_airports:
         excluded = {a.strip().upper() for a in args.exclude_airports.split(",") if a.strip()}
         cfg.origin_airports = [a for a in cfg.origin_airports if a not in excluded]
+        cfg.return_airports = [a for a in cfg.return_airports if a not in excluded]
+        cfg.destination_airports = [a for a in cfg.destination_airports if a not in excluded]
         cfg.allowed_stopover_hubs = [h for h in cfg.allowed_stopover_hubs if h not in excluded]
 
     db = Database(cfg.sqlite_db_path)
@@ -189,10 +200,16 @@ def main() -> int:
         return 0
 
     logger.info("Initializing Flight Search Pipeline...")
-    logger.info(f"Origins / Return airports: {', '.join(cfg.origin_airports)}")
+    logger.info(
+        f"Origins: {', '.join(cfg.origin_airports)} | "
+        f"Returns: {', '.join(cfg.effective_return_airports)}"
+    )
     if args.exclude_airports:
         logger.info(f"Excluded airports: {args.exclude_airports.upper()}")
-    logger.info(f"Target: South Germany -> Vietnam (HAN <-> SGN) + Stopover ({', '.join(cfg.allowed_stopover_hubs)})")
+    logger.info(
+        f"Destinations: {', '.join(cfg.destination_airports)} | "
+        f"Stopovers: {', '.join(cfg.allowed_stopover_hubs)}"
+    )
     logger.info(f"Budget: Top Deals <= {cfg.top_deal_price_eur:.0f} EUR, Max <= {cfg.max_price_eur:.0f} EUR")
     logger.info(f"Provider: {cfg.flight_provider} | Stride: {cfg.departure_step_days} days | Workers: {cfg.max_parallel_workers}")
     if args.no_cache:
