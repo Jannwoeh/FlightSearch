@@ -118,13 +118,39 @@ DEFAULT_ALLOWED_STOPOVER_HUBS: List[str] = [
     "KUL", "SIN", "TPE", "PEK", "PKX", "PVG", "CAN", "SZX", "CTU", "CKG", "HKG"
 ]
 
-# Vietnam Airports
-VIETNAM_AIRPORTS: Set[str] = {"HAN", "SGN"}
+# Default destination airports (Open-Jaw by default when >= 2 airports configured)
+DEFAULT_DESTINATIONS: List[str] = ["HAN", "SGN"]
+
+# Backward-compatible alias
+VIETNAM_AIRPORTS: Set[str] = set(DEFAULT_DESTINATIONS)
+
+
+def _parse_airport_list(
+    env_key: str,
+    default: List[str],
+    apply_exclusions: bool = True,
+) -> List[str]:
+    """Parse a comma-separated IATA airport list from environment variables."""
+    raw = os.getenv(env_key)
+    items = raw.split(",") if raw is not None else default
+    excluded: Set[str] = set()
+    if apply_exclusions:
+        excluded = {
+            x.strip().upper()
+            for x in os.getenv("EXCLUDE_AIRPORTS", "").split(",")
+            if x.strip()
+        }
+    result: List[str] = []
+    for item in items:
+        code = item.strip().upper()
+        if code and code not in excluded and code not in result:
+            result.append(code)
+    return result
 
 
 @dataclass
 class SearchConfig:
-    # Provider: 'mock', 'serpapi', 'tequila'
+    # Provider: 'mock', 'serpapi', 'tequila', 'direct'
     flight_provider: str = os.getenv("FLIGHT_PROVIDER", "mock").lower()
 
     # API Keys
@@ -148,27 +174,44 @@ class SearchConfig:
     min_stopover_days: int = int(os.getenv("MIN_STOPOVER_DAYS", "3"))
     max_stopover_days: int = int(os.getenv("MAX_STOPOVER_DAYS", "4"))
 
-    # Airports
+    # Airports (fully configurable, independent of specific airports or airport counts)
     origin_airports: List[str] = field(
-        default_factory=lambda: [
-            a.strip().upper()
-            for a in os.getenv("ORIGIN_AIRPORTS", ",".join(DEFAULT_ORIGINS)).split(",")
-            if a.strip() and a.strip().upper() not in {
-                x.strip().upper() for x in os.getenv("EXCLUDE_AIRPORTS", "").split(",") if x.strip()
-            }
-        ]
+        default_factory=lambda: _parse_airport_list("ORIGIN_AIRPORTS", DEFAULT_ORIGINS)
+    )
+    return_airports: List[str] = field(
+        default_factory=lambda: _parse_airport_list("RETURN_AIRPORTS", [])
+    )
+    destination_airports: List[str] = field(
+        default_factory=lambda: _parse_airport_list("DESTINATION_AIRPORTS", DEFAULT_DESTINATIONS)
     )
     allowed_stopover_hubs: List[str] = field(
-        default_factory=lambda: [
-            h.strip().upper()
-            for h in os.getenv(
-                "ALLOWED_STOPOVER_HUBS", ",".join(DEFAULT_ALLOWED_STOPOVER_HUBS)
-            ).split(",")
-            if h.strip() and h.strip().upper() not in {
-                x.strip().upper() for x in os.getenv("EXCLUDE_AIRPORTS", "").split(",") if x.strip()
-            }
-        ]
+        default_factory=lambda: _parse_airport_list("ALLOWED_STOPOVER_HUBS", DEFAULT_ALLOWED_STOPOVER_HUBS)
     )
+    forbidden_stopover_airports: Set[str] = field(
+        default_factory=lambda: set(
+            _parse_airport_list(
+                "FORBIDDEN_STOPOVER_AIRPORTS",
+                sorted(FORBIDDEN_STOPOVER_AIRPORTS),
+                apply_exclusions=False,
+            )
+        )
+    )
+    excluded_transit_airports: Set[str] = field(
+        default_factory=lambda: set(MIDDLE_EAST_AIRPORTS)
+    )
+    excluded_airline_codes: Set[str] = field(
+        default_factory=lambda: set(MIDDLE_EAST_AIRLINE_CODES)
+    )
+    excluded_airline_names: List[str] = field(
+        default_factory=lambda: list(MIDDLE_EAST_AIRLINE_NAMES)
+    )
+
+    # Routing options
+    require_destination_open_jaw: bool = (
+        os.getenv("REQUIRE_DESTINATION_OPEN_JAW", "true").lower() in ("true", "1", "yes")
+    )
+    # Optional cap on return airports tested per origin (0 = test all effective return airports)
+    max_return_airports_per_origin: int = int(os.getenv("MAX_RETURN_AIRPORTS_PER_ORIGIN", "0"))
 
     # Search planner step (days between sampled outbound departures to conserve API quota)
     departure_step_days: int = int(os.getenv("SEARCH_DEPARTURE_STEP_DAYS", "3"))
@@ -199,6 +242,26 @@ class SearchConfig:
     send_status_email_if_empty: bool = os.getenv("SEND_STATUS_EMAIL_IF_EMPTY", "true").lower() in (
         "true", "1", "yes"
     )
+
+    @property
+    def effective_return_airports(self) -> List[str]:
+        """Return configured return airports, defaulting to origin_airports if empty."""
+        return self.return_airports if self.return_airports else self.origin_airports
+
+    @property
+    def destination_pairs(self) -> List[tuple[str, str]]:
+        """
+        Compute valid (entry, exit) destination pairs dynamically for any number
+        of configured destination_airports (1 -> round-trip, >=2 -> open-jaw or all pairs).
+        """
+        dests = [d.strip().upper() for d in self.destination_airports if d.strip()]
+        if not dests:
+            return []
+        if len(dests) == 1:
+            return [(dests[0], dests[0])]
+        if self.require_destination_open_jaw:
+            return [(a, b) for a in dests for b in dests if a != b]
+        return [(a, b) for a in dests for b in dests]
 
 
 # Global default configuration instance
