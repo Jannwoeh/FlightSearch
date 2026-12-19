@@ -80,6 +80,57 @@ class TestDatabase(unittest.TestCase):
         # Non-existent key
         self.assertIsNone(self.db.get_cached_search("missing_key"))
 
+    def test_dach_origin_airports_and_geo_nearby_hubs_in_sqlite(self):
+        origins = set(self.db.get_origin_airports())
+        # Must include major DE airports + BSL, SZG, VIE, ZRH
+        for required in ["FRA", "MUC", "BER", "DUS", "HAM", "STR", "CGN", "HAJ", "NUE", "BSL", "SZG", "VIE", "ZRH"]:
+            self.assertIn(required, origins)
+        self.assertGreaterEqual(len(origins), 25)
+
+        # Nearby stopover hubs for Japan (NRT, KIX) within 2500 km
+        nearby_jp = self.db.find_nearby_stopover_hubs(["NRT", "KIX"], max_distance_km=2500.0)
+        self.assertIn("ICN", nearby_jp)
+        self.assertIn("TPE", nearby_jp)
+        self.assertIn("PVG", nearby_jp)
+        self.assertNotIn("NRT", nearby_jp)
+        self.assertNotIn("KIX", nearby_jp)
+
+        # Forbidden stopover exclusion works for Vietnam too
+        nearby_vn = self.db.find_nearby_stopover_hubs(
+            ["HAN", "SGN"], max_distance_km=3000.0, forbidden=["BKK", "DMK"]
+        )
+        self.assertIn("HKG", nearby_vn)
+        self.assertIn("SIN", nearby_vn)
+        self.assertNotIn("BKK", nearby_vn)
+        self.assertNotIn("DMK", nearby_vn)
+
+    def test_analytics_batch_tables_and_summary(self):
+        combos_written = self.db.upsert_route_combinations_batch([
+            (
+                "hash1", "STOPOVER_OUTBOUND", "ZRH", "BSL", "ICN", "NRT", "KIX",
+                "2027-08-01", "2027-08-05", "2027-08-17", 12, 3, "VALID_DEAL", 520.0, 680.0,
+                "2027-01-01T10:00:00",
+            ),
+            (
+                "hash2", "STOPOVER_INBOUND", "BER", "BER", "TPE", "NRT", "KIX",
+                "2027-08-01", "2027-08-14", "2027-08-17", 12, 3, "PRUNED_OUTER", 950.0, None,
+                "2027-01-01T10:00:00",
+            ),
+        ])
+        self.assertEqual(combos_written, 2)
+
+        obs_written = self.db.record_leg_observations_batch([
+            ("ZRH", "ICN", "2027-08-01", 280.0, 3, "KE", 0, 660, "mock", "2027-01-01T10:00:00"),
+            ("KIX", "BSL", "2027-08-17", 240.0, 2, "LX", 1, 780, "mock", "2027-01-01T10:00:00"),
+        ])
+        self.assertEqual(obs_written, 2)
+
+        summary = self.db.get_analytics_summary()
+        self.assertGreaterEqual(summary["origin_candidates"], 25)
+        self.assertEqual(summary["route_combinations_by_status"]["VALID_DEAL"], 1)
+        self.assertEqual(summary["route_combinations_by_status"]["PRUNED_OUTER"], 1)
+        self.assertEqual(summary["leg_price_observations"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
