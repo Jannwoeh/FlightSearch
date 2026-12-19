@@ -61,6 +61,9 @@ class MockFlightProvider(FlightProvider):
         leg_rng = random.Random(hash_seed)
 
         # Generate 2 to 3 flight options per leg
+        asia_codes = {"KUL", "SIN", "TPE", "PEK", "PKX", "PVG", "CAN", "SZX", "CTU", "CKG", "HKG", "HAN", "SGN", "DAD", "ICN", "NRT", "HND", "KIX"}
+        is_westbound_return = origin in asia_codes and destination not in asia_codes
+
         num_options = leg_rng.randint(2, 3)
         for i in range(num_options):
             airline = airline_pool[i % len(airline_pool)]
@@ -71,12 +74,19 @@ class MockFlightProvider(FlightProvider):
             leg_price = round(max(40.0, airline["base_price"] + price_delta), 2)
 
             dep_hour = leg_rng.choice(["09:15", "11:30", "14:45", "19:20", "22:10"])
-            # Calculate next day arrival for long haul
             if is_intra_asia:
                 arr_hour = "17:40"
                 arr_date = departure_date
                 layovers = []
                 duration = 210
+            elif is_westbound_return and i == 1:
+                # Realistic westbound daytime return flight arriving same calendar day (+0 days)
+                dep_hour = "09:15"
+                arr_hour = "16:30"
+                arr_date = departure_date
+                duration = 735
+                hub_map = {"CZ": ["CAN"], "MU": ["PVG"], "CA": ["PEK"], "CI": ["TPE"], "SQ": ["SIN"]}
+                layovers = hub_map.get(airline["code"], [])
             else:
                 arr_hour = "06:50"
                 # Next day arrival
@@ -112,19 +122,43 @@ class MockFlightProvider(FlightProvider):
 
         return candidates
 
+    def search_roundtrip(
+        self,
+        origin: str,
+        destination: str,
+        outbound_date: str,
+        return_date: str,
+    ) -> Optional[float]:
+        """Simulate realistic long-haul round-trip discount (15-24% cheaper than 2 one-ways)."""
+        out_legs = self.search_leg(origin, destination, outbound_date)
+        ret_legs = self.search_leg(destination, origin, return_date)
+        if not out_legs or not ret_legs:
+            return None
+        one_way_sum = min(l.price for l in out_legs) + min(l.price for l in ret_legs)
+        rt_rng = random.Random(hash(f"rt:{origin}:{destination}:{outbound_date}:{return_date}"))
+        discount = rt_rng.uniform(0.76, 0.85)
+        return round(one_way_sum * discount, 2)
+
+    def search_multi_city_price(
+        self,
+        slices: List[Dict[str, str]],
+    ) -> Optional[float]:
+        """Simulate realistic combined multi-city through-fare (8-14% cheaper than separate one-ways)."""
+        if not slices:
+            return None
+        one_way_sum = 0.0
+        for s in slices:
+            found = self.search_leg(s["origin"], s["destination"], s["date"])
+            if not found:
+                return None
+            one_way_sum += min(l.price for l in found)
+        mc_rng = random.Random(hash(f"mc:{slices}"))
+        discount = mc_rng.uniform(0.86, 0.92)
+        return round(one_way_sum * discount, 2)
+
     def search_multi_city(
         self,
         slices: List[Dict[str, str]],
     ) -> List[Itinerary]:
         """Assembles simulated multi-city itinerary from legs."""
-        legs = []
-        for s in slices:
-            found = self.search_leg(s["origin"], s["destination"], s["date"])
-            if found:
-                legs.append(found[0])
-
-        if len(legs) != 3:
-            return []
-
-        total_price = sum(leg.price for leg in legs)
         return []

@@ -6,11 +6,13 @@ airlines, departure times, flight durations, and layovers from Google's aria-lab
 
 from datetime import datetime, timedelta
 import logging
+import random
 import re
 import time
 from typing import List, Dict, Any, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from database.models import FlightLeg, FlightSegment, Itinerary
 from config import MIDDLE_EAST_AIRLINE_CODES, MIDDLE_EAST_AIRLINE_NAMES
@@ -54,12 +56,27 @@ class DirectGoogleFlightsProvider(FlightProvider):
         "CONSENT": "YES+cb.20230531-04-p0.de+FX+999",
     }
 
-    def __init__(self, timeout_seconds: int = 15, max_retries: int = 2):
+    def __init__(self, timeout_seconds: int = 15, max_retries: int = 2, pool_size: int = 64):
         self.timeout = timeout_seconds
         self.max_retries = max_retries
         self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self.session.headers.update(self.HEADERS)
         self.session.cookies.update(self.COOKIES)
+
+    @staticmethod
+    def _parse_eur_price(label: str) -> Optional[float]:
+        """Extract EUR fare from Google Flights aria-label, handling thousands separators (e.g. '1.250 Euro')."""
+        price_m = re.search(r"(\d{1,3}(?:[.\s\u00a0]\d{3})+|\d+)\s+Euro", label)
+        if not price_m:
+            return None
+        normalized = re.sub(r"[.\s\u00a0]", "", price_m.group(1))
+        try:
+            return float(normalized)
+        except ValueError:
+            return None
 
     def _parse_aria_labels(
         self,
@@ -78,12 +95,9 @@ class DirectGoogleFlightsProvider(FlightProvider):
             if "Flug auswählen" not in l and "Gesamtdauer" not in l and "Euro" not in l:
                 continue
 
-            # 1. Price
-            price_m = re.search(r"(\d+)\s+Euro", l)
-            if not price_m:
-                continue
-            price = float(price_m.group(1))
-            if price <= 10.0 or price > 2500.0:
+            # 1. Price (supports German thousands separators like '1.250 Euro')
+            price = self._parse_eur_price(l)
+            if price is None or price <= 10.0 or price > 5000.0:
                 continue
 
             # 2. Airline
@@ -197,11 +211,60 @@ class DirectGoogleFlightsProvider(FlightProvider):
                         legs.sort(key=lambda x: x.price)
                         return legs
                 elif response.status_code in (429, 503):
-                    time.sleep(2 * attempt)
+                    time.sleep((2 ** attempt) * random.uniform(0.75, 1.35))
             except requests.RequestException:
-                time.sleep(1.5 * attempt)
+                time.sleep(1.5 * attempt * random.uniform(0.75, 1.25))
 
         return []
+
+    def _query_cheapest_fare(self, query_str: str, origin: str, destination: str, departure_date: str) -> Optional[float]:
+        """Query Google Flights for a composite fare (round-trip or multi-city) and return cheapest allowed EUR price."""
+        params = {
+            "q": query_str,
+            "curr": "EUR",
+            "hl": "de",
+            "gl": "de",
+        }
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                response = self.session.get(self.SEARCH_URL, params=params, timeout=self.timeout)
+                if response.status_code == 200:
+                    legs = self._parse_aria_labels(response.text, origin, destination, departure_date)
+                    if legs:
+                        return min(leg.price for leg in legs)
+                    return None
+                elif response.status_code in (429, 503):
+                    time.sleep((2 ** attempt) * random.uniform(0.75, 1.35))
+            except requests.RequestException:
+                time.sleep(1.5 * attempt * random.uniform(0.75, 1.25))
+        return None
+
+    def search_roundtrip(
+        self,
+        origin: str,
+        destination: str,
+        outbound_date: str,
+        return_date: str,
+    ) -> Optional[float]:
+        """Query Google Flights directly for a round-trip fare."""
+        query_str = f"Hin- und Rückflug von {origin} nach {destination} vom {outbound_date} bis {return_date}"
+        return self._query_cheapest_fare(query_str, origin, destination, outbound_date)
+
+    def search_multi_city_price(
+        self,
+        slices: List[Dict[str, str]],
+    ) -> Optional[float]:
+        """Query Google Flights directly for a combined multi-city ticket fare."""
+        if not slices:
+            return None
+        parts = [f"{s['origin']} to {s['destination']} on {s['date']}" for s in slices]
+        query_str = "Multi-city flights from " + ", ".join(parts)
+        return self._query_cheapest_fare(
+            query_str,
+            slices[0]["origin"],
+            slices[-1]["destination"],
+            slices[0]["date"],
+        )
 
     def search_multi_city(
         self,

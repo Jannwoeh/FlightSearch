@@ -9,6 +9,7 @@ import time
 from typing import List, Dict, Any, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from database.models import FlightLeg, FlightSegment, Itinerary
 from providers.base import FlightProvider
@@ -19,10 +20,14 @@ logger = logging.getLogger(__name__)
 class KiwiTequilaProvider(FlightProvider):
     BASE_URL = "https://tequila-api.kiwi.com"
 
-    def __init__(self, api_key: str, max_retries: int = 3, timeout_seconds: int = 25):
+    def __init__(self, api_key: str, max_retries: int = 3, timeout_seconds: int = 25, pool_size: int = 64):
         self.api_key = api_key
         self.max_retries = max_retries
         self.timeout = timeout_seconds
+        self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
 
     def _headers(self) -> Dict[str, str]:
         return {
@@ -62,7 +67,7 @@ class KiwiTequilaProvider(FlightProvider):
 
         for attempt in range(1, self.max_retries + 1):
             try:
-                response = requests.get(url, headers=self._headers(), params=params, timeout=self.timeout)
+                response = self.session.get(url, headers=self._headers(), params=params, timeout=self.timeout)
                 if response.status_code == 200:
                     data = response.json()
                     results = []
@@ -108,6 +113,41 @@ class KiwiTequilaProvider(FlightProvider):
                 time.sleep(2 * attempt)
 
         return []
+
+    def search_roundtrip(
+        self,
+        origin: str,
+        destination: str,
+        outbound_date: str,
+        return_date: str,
+    ) -> Optional[float]:
+        """Search round-trip fares via Kiwi /v2/search endpoint."""
+        if not self.api_key:
+            return None
+        out_dt = self._format_date(outbound_date)
+        ret_dt = self._format_date(return_date)
+        params = {
+            "fly_from": origin,
+            "fly_to": destination,
+            "date_from": out_dt,
+            "date_to": out_dt,
+            "return_from": ret_dt,
+            "return_to": ret_dt,
+            "flight_type": "round",
+            "curr": "EUR",
+            "max_stopovers": 2,
+            "limit": 5,
+        }
+        url = f"{self.BASE_URL}/v2/search"
+        try:
+            response = self.session.get(url, headers=self._headers(), params=params, timeout=self.timeout)
+            if response.status_code == 200:
+                data = response.json()
+                prices = [float(item["price"]) for item in data.get("data", []) if item.get("price") is not None]
+                return min(prices) if prices else None
+        except requests.RequestException as e:
+            logger.warning(f"Kiwi roundtrip request exception: {e}")
+        return None
 
     def search_multi_city(
         self,

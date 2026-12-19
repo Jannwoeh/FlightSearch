@@ -120,20 +120,26 @@ class FlightLeg:
 
 @dataclass
 class Itinerary:
-    pattern: str  # 'STOPOVER_OUTBOUND' (Europe -> Hub -> VN -> Europe) or 'STOPOVER_INBOUND' (Europe -> VN -> Hub -> Europe)
+    pattern: str  # 'NO_STOPOVER', 'STOPOVER_OUTBOUND', 'STOPOVER_INBOUND', 'HUB_ROUNDTRIP', 'DOUBLE_STOPOVER'
     origin: str  # e.g. MUC
     return_airport: str  # e.g. STR (can be different or same)
-    stopover_hub: str  # e.g. KUL
+    stopover_hub: str  # e.g. KUL (or "" for NO_STOPOVER)
     vietnam_entry: str  # HAN or SGN
     vietnam_exit: str   # SGN or HAN (open-jaw)
     outbound_date: str  # YYYY-MM-DD (start in Europe)
     return_arrival_date: str  # YYYY-MM-DD (touchdown in Europe)
     vietnam_days: int   # 12 - 14 days
-    stopover_days: int  # 3 - 4 days
+    stopover_days: int  # 3 - 4 days (or 0 for NO_STOPOVER)
     total_price: float  # Total in EUR per person
     legs: List[FlightLeg] = field(default_factory=list)
     deep_links: Dict[str, str] = field(default_factory=dict)
     booking_token: Optional[str] = None
+    second_stopover_hub: str = ""
+    second_stopover_days: int = 0
+    pricing_mode: str = "ONE_WAY_SUM"  # ONE_WAY_SUM, ROUNDTRIP_HUB_COMBO, ROUNDTRIP_DIRECT, MULTI_CITY_TICKET
+    one_way_total_price: Optional[float] = None
+    roundtrip_outer_price: Optional[float] = None
+    multi_city_price: Optional[float] = None
 
     @property
     def is_top_deal(self) -> bool:
@@ -153,7 +159,11 @@ class Itinerary:
 
     @property
     def stopover_hub_name(self) -> str:
-        return get_airport_name(self.stopover_hub)
+        return get_airport_name(self.stopover_hub) if self.stopover_hub else "Ohne Stopover"
+
+    @property
+    def second_stopover_hub_name(self) -> str:
+        return get_airport_name(self.second_stopover_hub) if self.second_stopover_hub else ""
 
     @property
     def vietnam_entry_name(self) -> str:
@@ -170,8 +180,11 @@ class Itinerary:
         for leg in self.legs:
             for seg in leg.segments:
                 flight_keys.append(f"{seg.flight_number}:{seg.departure_airport}->{seg.arrival_airport}")
+        hub_part = self.stopover_hub
+        if self.second_stopover_hub:
+            hub_part = f"{self.stopover_hub}+{self.second_stopover_hub}"
         key_str = (
-            f"{self.pattern}|{self.origin}|{self.return_airport}|{self.stopover_hub}|"
+            f"{self.pattern}|{self.origin}|{self.return_airport}|{hub_part}|"
             f"{self.vietnam_entry}->{self.vietnam_exit}|"
             f"{self.outbound_date}|{self.return_arrival_date}|"
             f"{'|'.join(flight_keys)}"
@@ -185,13 +198,19 @@ class Itinerary:
             "origin": self.origin,
             "return_airport": self.return_airport,
             "stopover_hub": self.stopover_hub,
+            "second_stopover_hub": self.second_stopover_hub,
             "vietnam_entry": self.vietnam_entry,
             "vietnam_exit": self.vietnam_exit,
             "outbound_date": self.outbound_date,
             "return_arrival_date": self.return_arrival_date,
             "vietnam_days": self.vietnam_days,
             "stopover_days": self.stopover_days,
+            "second_stopover_days": self.second_stopover_days,
             "total_price": self.total_price,
+            "pricing_mode": self.pricing_mode,
+            "one_way_total_price": self.one_way_total_price,
+            "roundtrip_outer_price": self.roundtrip_outer_price,
+            "multi_city_price": self.multi_city_price,
             "is_top_deal": self.is_top_deal,
             "is_different_return": self.is_different_return,
             "legs": [leg.to_dict() for leg in self.legs],

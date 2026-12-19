@@ -126,7 +126,12 @@ python3 main.py [OPTIONEN]
 | `--auto-stopovers` | Wählt Stopover-Hubs automatisch per Geo-Distanz in der Nähe der Zielflughäfen |
 | `--stopover-radius-km <KM>` | Maximaler Radius in km für `--auto-stopovers` (Standard: `3000`) |
 | `--exclude <IATA,...>` / `--exclude-airports` | Schließt einzelne Flughäfen oder Stopover-Hubs aus (z. B. `--exclude VIE,SZG`) |
-| `--step-days <N>` | Abtastschritt in Tagen für Abflugdaten (Standard: `3`) |
+| `--double-stopover` | Aktiviert zusätzlich 4-Leg-`DOUBLE_STOPOVER`-Kombinationen (Stopover auf Hin- und Rückweg) |
+| `--multi-city-pricing` | Vergleicht Top-Kandidaten zusätzlich gegen echte Multi-City-Durchgangstarife |
+| `--no-benchmark` | Überspringt 2-Leg-`NO_STOPOVER`-Benchmark-Routen |
+| `--export-analytics <ORDNER>` | Streaming-Export aller Big-Data-Tabellen aus SQLite (`jsonl` oder `csv`, O(chunk_size) RAM) |
+| `--export-format {jsonl,csv}` | Exportformat für `--export-analytics` (Standard: `jsonl`, direkt lesbar mit DuckDB/Polars/Spark) |
+| `--step-days <N>` | Abtastschritt in Tagen für Abflugdaten (Standard: `1` = jeder Tag) |
 | `--max-deals <N>` | Maximale Anzahl angezeigter/versendeter Top-Deals (Standard: `25`) |
 | `--log-level {DEBUG,INFO,WARNING,ERROR}` | Steuert die Logging-Ausgabe |
 
@@ -150,8 +155,19 @@ Alle Konfigurationsoptionen sind in [`.env.example`](.env.example) dokumentiert.
 | `STOPOVER_MAX_DISTANCE_KM` | `3000.0` | Maximaler Geo-Radius (Haversine) um das Zielgebiet |
 | `MAX_RETURN_AIRPORTS_PER_ORIGIN` | `0` *(unbegrenzt)* | Optionales Limit für getestete Rückkehrflughäfen pro Abflughafen |
 | `EXCLUDE_AIRPORTS` | *(leer)* | Global ausgeschlossene IATA-Codes |
-| `SEARCH_DEPARTURE_STEP_DAYS` | `3` | Schrittweite in Tagen zur Reduktion von API-Anfragen |
-| `MAX_PARALLEL_WORKERS` | `8` | Anzahl paralleler Worker-Threads beim Prefetching |
+| `INCLUDE_NO_STOPOVER` | `true` | Aktiviert 2-Leg-Open-Jaw-/Round-Trip-Benchmark ohne mehrtägigen Stopover |
+| `INCLUDE_HUB_ROUNDTRIP` | `true` | Aktiviert 4-Leg-Kombinationen über denselben Stopover-Hub (ideal für günstige Round-Trip-Tarife) |
+| `INCLUDE_DOUBLE_STOPOVER` | `false` | Aktiviert 4-Leg-Kombinationen mit Stopover auf Hin- und Rückweg |
+| `ENABLE_ROUNDTRIP_PRICING` | `true` | Vergleicht symmetrische Außenstrecken gegen Round-Trip-Tarife (`ROUNDTRIP_HUB_COMBO` / `ROUNDTRIP_DIRECT`) |
+| `ENABLE_MULTI_CITY_PRICING` | `false` | Prüft Top-Kandidaten zusätzlich gegen Multi-City-Durchgangstarife (`MULTI_CITY_TICKET`) |
+| `MAX_LEG_CANDIDATES_PER_SLICE` | `3` | Top-N erlaubte Flüge pro Leg (Fallback, falls der günstigste Flug an Deadline/Chronologie scheitert) |
+| `RECORD_ALL_COMBINATION_OBSERVATIONS` | `true` | Schreibt append-only Kombinations-Zeitreihen in `combination_price_observations` für Big-Data-Analysen |
+| `SEARCH_DEPARTURE_STEP_DAYS` | `1` | Schrittweite in Tagen (`1` = alle Abflugtage ohne Lücken) |
+| `MAX_PARALLEL_WORKERS` | `min(48, 8×CPU)` | Anzahl paralleler I/O-Worker-Threads beim Prefetching (Cap: 128, ideal für Gigabit-Uplink) |
+| `HTTP_POOL_SIZE` | `128` | HTTP-Connection-Pool-Größe (Keep-Alive / TLS-Reuse; skaliert automatisch ≥ `MAX_PARALLEL_WORKERS`) |
+| `SQLITE_CACHE_SIZE_MB` | `256` | SQLite-RAM-Cache in MB (`PRAGMA cache_size`) |
+| `SQLITE_MMAP_SIZE_MB` | `1024` | Memory-Mapped-I/O-Größe in MB für schnelle Linux-Lesezugriffe (`PRAGMA mmap_size`) |
+| `ANALYTICS_BATCH_SIZE` | `2000` | Batch-Größe für transaktionale SQLite-`executemany`-Writes (Cache + Analytics) |
 | `CACHE_TTL_HOURS` | `24` | Gültigkeitsdauer gecachter Flugabfragen in Stunden |
 | `SMTP_ENABLED` | `false` | Aktiviert den produktiven SMTP-E-Mail-Versand |
 | `SMTP_HOST` / `SMTP_PORT` | `smtp.gmail.com` / `587` | SMTP-Server und TLS-Port |

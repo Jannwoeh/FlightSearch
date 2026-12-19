@@ -2,9 +2,11 @@
 SQLite Database manager for caching, deal persistence, and notification tracking.
 """
 
+import csv
 from datetime import datetime, timedelta
 import json
 import logging
+import os
 import sqlite3
 from typing import List, Optional, Sequence, Tuple, Dict, Any
 
@@ -15,9 +17,16 @@ logger = logging.getLogger(__name__)
 
 
 class Database:
-    def __init__(self, db_path: str = "flights.db"):
+    def __init__(
+        self,
+        db_path: str = "flights.db",
+        cache_size_mb: Optional[int] = None,
+        mmap_size_mb: Optional[int] = None,
+    ):
         self.db_path = db_path
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.cache_size_mb = cache_size_mb if cache_size_mb is not None else int(os.getenv("SQLITE_CACHE_SIZE_MB", "256"))
+        self.mmap_size_mb = mmap_size_mb if mmap_size_mb is not None else int(os.getenv("SQLITE_MMAP_SIZE_MB", "1024"))
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         self._init_db()
 
@@ -36,11 +45,17 @@ class Database:
         """Create tables and indices if they do not exist."""
         cursor = self._conn.cursor()
 
-        # Performance tuning for SQLite (analytical / batch workload)
+        # Performance tuning for SQLite (multi-core Linux / Big-Data batch workload)
+        cache_kb = max(16, self.cache_size_mb) * 1024
+        mmap_bytes = max(0, self.mmap_size_mb) * 1024 * 1024
         cursor.execute("PRAGMA journal_mode = WAL")
         cursor.execute("PRAGMA synchronous = NORMAL")
         cursor.execute("PRAGMA temp_store = MEMORY")
-        cursor.execute("PRAGMA cache_size = -16000")
+        cursor.execute(f"PRAGMA cache_size = -{cache_kb}")
+        if mmap_bytes > 0:
+            cursor.execute(f"PRAGMA mmap_size = {mmap_bytes}")
+        cursor.execute("PRAGMA busy_timeout = 30000")
+        cursor.execute("PRAGMA wal_autocheckpoint = 4000")
 
         # Deals table
         cursor.execute("""
@@ -115,7 +130,7 @@ class Database:
             )
         """)
 
-        # Combination index table: tracks planned & evaluated multi-city combinations
+        # Combination index table: tracks planned & evaluated 2/3/4-leg combinations
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS route_combinations (
                 combo_hash TEXT PRIMARY KEY,
@@ -133,9 +148,35 @@ class Database:
                 status TEXT NOT NULL,
                 outer_min_price REAL,
                 total_price REAL,
-                last_evaluated_at TEXT NOT NULL
+                last_evaluated_at TEXT NOT NULL,
+                leg_count INTEGER NOT NULL DEFAULT 3,
+                second_stopover_hub TEXT NOT NULL DEFAULT '',
+                second_stopover_days INTEGER NOT NULL DEFAULT 0,
+                leg4_date TEXT NOT NULL DEFAULT '',
+                pricing_mode TEXT NOT NULL DEFAULT 'ONE_WAY_SUM',
+                one_way_total_price REAL,
+                roundtrip_outer_price REAL,
+                multi_city_price REAL,
+                run_id INTEGER
             )
         """)
+
+        # Backward-compatible schema migrations for cached SQLite databases
+        self._ensure_columns(
+            cursor,
+            "route_combinations",
+            {
+                "leg_count": "INTEGER NOT NULL DEFAULT 3",
+                "second_stopover_hub": "TEXT NOT NULL DEFAULT ''",
+                "second_stopover_days": "INTEGER NOT NULL DEFAULT 0",
+                "leg4_date": "TEXT NOT NULL DEFAULT ''",
+                "pricing_mode": "TEXT NOT NULL DEFAULT 'ONE_WAY_SUM'",
+                "one_way_total_price": "REAL",
+                "roundtrip_outer_price": "REAL",
+                "multi_city_price": "REAL",
+                "run_id": "INTEGER",
+            },
+        )
 
         # Append-only analytical fact table: leg-level price time series for Big-Data analytics
         cursor.execute("""
@@ -154,6 +195,50 @@ class Database:
             )
         """)
 
+        # Append-only analytical fact table: round-trip long-haul price time series
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS roundtrip_price_observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                origin TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                outbound_date TEXT NOT NULL,
+                return_date TEXT NOT NULL,
+                roundtrip_price REAL NOT NULL,
+                provider TEXT NOT NULL,
+                observed_at TEXT NOT NULL
+            )
+        """)
+
+        # Append-only analytical fact table: full combination pricing time series per run
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS combination_price_observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER,
+                combo_hash TEXT NOT NULL,
+                pattern TEXT NOT NULL,
+                leg_count INTEGER NOT NULL,
+                origin TEXT NOT NULL,
+                return_airport TEXT NOT NULL,
+                stopover_hub TEXT NOT NULL,
+                second_stopover_hub TEXT NOT NULL DEFAULT '',
+                dest_entry TEXT NOT NULL,
+                dest_exit TEXT NOT NULL,
+                outbound_date TEXT NOT NULL,
+                return_arrival_date TEXT,
+                stay_days INTEGER NOT NULL,
+                stopover_days INTEGER NOT NULL,
+                second_stopover_days INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                pricing_mode TEXT NOT NULL,
+                one_way_total_price REAL,
+                roundtrip_outer_price REAL,
+                multi_city_price REAL,
+                effective_total_price REAL,
+                provider TEXT NOT NULL,
+                observed_at TEXT NOT NULL
+            )
+        """)
+
         # Indices
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_deals_price ON deals(total_price)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_deals_outbound ON deals(outbound_date)")
@@ -162,7 +247,51 @@ class Database:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_airports_hub_geo ON airports(is_stopover_hub, lat, lon)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_combos_route ON route_combinations(origin, dest_entry, stopover_hub)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_combos_status_price ON route_combinations(status, total_price)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_combos_pattern_pricing ON route_combinations(pattern, pricing_mode, total_price)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_leg_obs_route_date ON leg_price_observations(origin, destination, travel_date, observed_at)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_rt_obs_route_dates ON roundtrip_price_observations(origin, destination, outbound_date, return_date, observed_at)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_combo_obs_run_pattern ON combination_price_observations(run_id, pattern, status)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_combo_obs_route_time ON combination_price_observations(origin, dest_entry, stopover_hub, observed_at)")
+
+        # Analytical SQL Views for direct BI / DuckDB / SQLite reporting
+        cursor.execute("""
+            CREATE VIEW IF NOT EXISTS v_pattern_price_comparison AS
+            SELECT
+                pattern,
+                pricing_mode,
+                COUNT(*) AS evaluated_combinations,
+                SUM(CASE WHEN status = 'VALID_DEAL' THEN 1 ELSE 0 END) AS valid_deals,
+                MIN(total_price) AS min_total_price,
+                ROUND(AVG(total_price), 2) AS avg_total_price,
+                MAX(total_price) AS max_total_price,
+                ROUND(AVG(
+                    CASE
+                        WHEN one_way_total_price IS NOT NULL AND total_price IS NOT NULL
+                        THEN one_way_total_price - total_price
+                        ELSE 0.0
+                    END
+                ), 2) AS avg_savings_vs_one_way
+            FROM route_combinations
+            GROUP BY pattern, pricing_mode
+        """)
+
+        cursor.execute("""
+            CREATE VIEW IF NOT EXISTS v_stopover_hub_analytics AS
+            SELECT
+                rc.stopover_hub,
+                a.city AS hub_city,
+                a.country AS hub_country,
+                a.lat AS hub_lat,
+                a.lon AS hub_lon,
+                COUNT(*) AS evaluated_combinations,
+                SUM(CASE WHEN rc.status = 'VALID_DEAL' THEN 1 ELSE 0 END) AS valid_deals,
+                MIN(rc.total_price) AS min_total_price,
+                ROUND(AVG(rc.total_price), 2) AS avg_total_price
+            FROM route_combinations rc
+            LEFT JOIN airports a ON rc.stopover_hub = a.iata
+            WHERE rc.stopover_hub != ''
+            GROUP BY rc.stopover_hub, a.city, a.country, a.lat, a.lon
+        """)
 
         # Seed / sync geo-referenced airport catalog in batch
         cursor.executemany("""
@@ -179,6 +308,15 @@ class Database:
         ])
 
         self._conn.commit()
+
+    @staticmethod
+    def _ensure_columns(cursor: sqlite3.Cursor, table_name: str, columns: Dict[str, str]) -> None:
+        """Safely add missing columns to an existing SQLite table for backward compatibility."""
+        cursor.execute(f"PRAGMA table_info({table_name})")
+        existing = {row["name"] for row in cursor.fetchall()}
+        for col_name, col_def in columns.items():
+            if col_name not in existing:
+                cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
 
     # --------------------------------------------------------------------------
     # Deal Persistence & Deduplication
@@ -303,7 +441,7 @@ class Database:
                 return None
         return None
 
-    def set_cached_search(self, cache_key: str, data: Any, ttl_hours: int = 12) -> None:
+    def set_cached_search(self, cache_key: str, data: Any, ttl_hours: int = 12, commit: bool = True) -> None:
         """Store search result into cache with TTL."""
         now = datetime.now()
         created_at = now.isoformat()
@@ -315,7 +453,30 @@ class Database:
             INSERT OR REPLACE INTO search_cache (cache_key, cached_data, created_at, expires_at)
             VALUES (?, ?, ?, ?)
         """, (cache_key, data_json, created_at, expires_at))
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
+
+    def set_cached_search_batch(
+        self,
+        entries: Sequence[Tuple[str, Any]],
+        ttl_hours: int = 12,
+        commit: bool = True,
+    ) -> int:
+        """Batch-store multiple search cache entries in a single transaction to eliminate per-leg fsync stalls."""
+        if not entries:
+            return 0
+        now = datetime.now()
+        created_at = now.isoformat()
+        expires_at = (now + timedelta(hours=ttl_hours)).isoformat()
+        rows = [(k, json.dumps(v), created_at, expires_at) for k, v in entries]
+        cursor = self._conn.cursor()
+        cursor.executemany("""
+            INSERT OR REPLACE INTO search_cache (cache_key, cached_data, created_at, expires_at)
+            VALUES (?, ?, ?, ?)
+        """, rows)
+        if commit:
+            self._conn.commit()
+        return len(rows)
 
     def clear_cache(self) -> int:
         """Clear all search cache entries immediately."""
@@ -427,30 +588,52 @@ class Database:
     ) -> int:
         """
         Batch-upsert evaluated route combinations into SQLite using executemany.
-        Each tuple must match:
+        Accepts either legacy 16-tuples or extended 25-tuples:
         (combo_hash, pattern, origin, return_airport, stopover_hub, dest_entry,
          dest_exit, outbound_date, leg2_date, leg3_date, stay_days, stopover_days,
-         status, outer_min_price, total_price, last_evaluated_at)
+         status, outer_min_price, total_price, last_evaluated_at,
+         [leg_count, second_stopover_hub, second_stopover_days, leg4_date,
+          pricing_mode, one_way_total_price, roundtrip_outer_price, multi_city_price, run_id])
         """
         if not rows:
             return 0
+        normalized_rows = []
+        for r in rows:
+            if len(r) == 16:
+                normalized_rows.append(
+                    r + (3, "", 0, "", "ONE_WAY_SUM", r[14], None, None, None)
+                )
+            else:
+                normalized_rows.append(r)
+
         cursor = self._conn.cursor()
         cursor.executemany("""
             INSERT INTO route_combinations (
                 combo_hash, pattern, origin, return_airport, stopover_hub,
                 dest_entry, dest_exit, outbound_date, leg2_date, leg3_date,
                 stay_days, stopover_days, status, outer_min_price, total_price,
-                last_evaluated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_evaluated_at, leg_count, second_stopover_hub, second_stopover_days,
+                leg4_date, pricing_mode, one_way_total_price, roundtrip_outer_price,
+                multi_city_price, run_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(combo_hash) DO UPDATE SET
                 status = excluded.status,
                 outer_min_price = excluded.outer_min_price,
                 total_price = excluded.total_price,
-                last_evaluated_at = excluded.last_evaluated_at
-        """, rows)
+                last_evaluated_at = excluded.last_evaluated_at,
+                leg_count = excluded.leg_count,
+                second_stopover_hub = excluded.second_stopover_hub,
+                second_stopover_days = excluded.second_stopover_days,
+                leg4_date = excluded.leg4_date,
+                pricing_mode = excluded.pricing_mode,
+                one_way_total_price = excluded.one_way_total_price,
+                roundtrip_outer_price = excluded.roundtrip_outer_price,
+                multi_city_price = excluded.multi_city_price,
+                run_id = excluded.run_id
+        """, normalized_rows)
         if commit:
             self._conn.commit()
-        return len(rows)
+        return len(normalized_rows)
 
     def record_leg_observations_batch(
         self,
@@ -476,8 +659,110 @@ class Database:
             self._conn.commit()
         return len(rows)
 
+    def record_roundtrip_observations_batch(
+        self,
+        rows: Sequence[Tuple[Any, ...]],
+        commit: bool = True,
+    ) -> int:
+        """
+        Batch-insert append-only round-trip fare observations for Big-Data analytics.
+        Each tuple must match:
+        (origin, destination, outbound_date, return_date, roundtrip_price, provider, observed_at)
+        """
+        if not rows:
+            return 0
+        cursor = self._conn.cursor()
+        cursor.executemany("""
+            INSERT INTO roundtrip_price_observations (
+                origin, destination, outbound_date, return_date, roundtrip_price, provider, observed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, rows)
+        if commit:
+            self._conn.commit()
+        return len(rows)
+
+    def record_combination_observations_batch(
+        self,
+        rows: Sequence[Tuple[Any, ...]],
+        commit: bool = True,
+    ) -> int:
+        """
+        Batch-insert append-only combination price observations for Big-Data time-series analytics.
+        """
+        if not rows:
+            return 0
+        cursor = self._conn.cursor()
+        cursor.executemany("""
+            INSERT INTO combination_price_observations (
+                run_id, combo_hash, pattern, leg_count, origin, return_airport,
+                stopover_hub, second_stopover_hub, dest_entry, dest_exit,
+                outbound_date, return_arrival_date, stay_days, stopover_days,
+                second_stopover_days, status, pricing_mode, one_way_total_price,
+                roundtrip_outer_price, multi_city_price, effective_total_price,
+                provider, observed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, rows)
+        if commit:
+            self._conn.commit()
+        return len(rows)
+
+    def export_analytics(
+        self,
+        output_dir: str,
+        fmt: str = "jsonl",
+        chunk_size: int = 5000,
+    ) -> Dict[str, int]:
+        """
+        Stream-export analytical dimension & fact tables in O(chunk_size) memory
+        to NDJSON (.jsonl) or CSV (.csv) for DuckDB, Polars, Spark, or Parquet pipelines.
+        """
+        os.makedirs(output_dir, exist_ok=True)
+        tables = (
+            "airports",
+            "leg_price_observations",
+            "roundtrip_price_observations",
+            "route_combinations",
+            "combination_price_observations",
+            "deals",
+        )
+        exported_counts: Dict[str, int] = {}
+        fmt_lower = fmt.lower()
+        if fmt_lower not in ("jsonl", "csv"):
+            raise ValueError(f"Unsupported export format '{fmt}'. Expected 'jsonl' or 'csv'.")
+
+        cursor = self._conn.cursor()
+        for table in tables:
+            cursor.execute(f"SELECT * FROM {table}")
+            col_names = [desc[0] for desc in cursor.description]
+            out_path = os.path.join(output_dir, f"{table}.{fmt_lower}")
+            row_count = 0
+
+            with open(out_path, "w", encoding="utf-8", newline="") as f:
+                if fmt_lower == "csv":
+                    writer = csv.writer(f)
+                    writer.writerow(col_names)
+                    while True:
+                        batch = cursor.fetchmany(chunk_size)
+                        if not batch:
+                            break
+                        for row in batch:
+                            writer.writerow([row[col] for col in col_names])
+                            row_count += 1
+                else:
+                    while True:
+                        batch = cursor.fetchmany(chunk_size)
+                        if not batch:
+                            break
+                        for row in batch:
+                            f.write(json.dumps({col: row[col] for col in col_names}, ensure_ascii=False) + "\n")
+                            row_count += 1
+
+            exported_counts[table] = row_count
+
+        return exported_counts
+
     def get_analytics_summary(self) -> Dict[str, Any]:
-        """Return compact analytical aggregates across airports, combinations, and leg observations."""
+        """Return compact analytical aggregates across airports, combinations, and observations."""
         cursor = self._conn.cursor()
         cursor.execute("SELECT COUNT(*) AS cnt FROM airports")
         airports_total = cursor.fetchone()["cnt"]
@@ -488,12 +773,28 @@ class Database:
         cursor.execute("SELECT status, COUNT(*) AS cnt FROM route_combinations GROUP BY status")
         combos_by_status = {row["status"]: row["cnt"] for row in cursor.fetchall()}
 
+        cursor.execute("SELECT pattern, COUNT(*) AS cnt FROM route_combinations GROUP BY pattern")
+        combos_by_pattern = {row["pattern"]: row["cnt"] for row in cursor.fetchall()}
+
+        cursor.execute("SELECT pricing_mode, COUNT(*) AS cnt FROM route_combinations GROUP BY pricing_mode")
+        combos_by_pricing_mode = {row["pricing_mode"]: row["cnt"] for row in cursor.fetchall()}
+
         cursor.execute("SELECT COUNT(*) AS cnt FROM leg_price_observations")
         leg_observations = cursor.fetchone()["cnt"]
+
+        cursor.execute("SELECT COUNT(*) AS cnt FROM roundtrip_price_observations")
+        roundtrip_observations = cursor.fetchone()["cnt"]
+
+        cursor.execute("SELECT COUNT(*) AS cnt FROM combination_price_observations")
+        combination_observations = cursor.fetchone()["cnt"]
 
         return {
             "airports_total": airports_total,
             "origin_candidates": origin_candidates,
             "route_combinations_by_status": combos_by_status,
+            "route_combinations_by_pattern": combos_by_pattern,
+            "route_combinations_by_pricing_mode": combos_by_pricing_mode,
             "leg_price_observations": leg_observations,
+            "roundtrip_price_observations": roundtrip_observations,
+            "combination_observations": combination_observations,
         }

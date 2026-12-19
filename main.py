@@ -54,15 +54,18 @@ def show_database_status(db: Database, cfg: Optional[SearchConfig] = None) -> No
     for idx, d in enumerate(deals, start=1):
         orig_name = get_airport_name(d['origin'])
         ret_name = get_airport_name(d['return_airport'])
-        hub_name = get_airport_name(d['stopover_hub'])
+        hub_name = get_airport_name(d['stopover_hub']) if d['stopover_hub'] else "Ohne Stopover"
         vn_entry = get_airport_name(d['vietnam_entry'])
         vn_exit = get_airport_name(d['vietnam_exit'])
 
         badge = "🟢 [TOP-DEAL <= 750€]" if d['total_price'] <= 750.0 else "🔵 [DEAL <= 800€]"
         openjaw = f" (Gabelflug Rückkehr nach {ret_name})" if d['origin'] != d['return_airport'] else ""
 
-        print(f"\n#{idx:02d} {badge} GESAMTPREIS: {d['total_price']:.2f} € pro Person{openjaw}")
-        print(f"    Reiseroute: {orig_name} -> {hub_name} ({d['stopover_days']} Tage) -> Vietnam ({vn_entry} -> {vn_exit}, {d['vietnam_days']} Tage) -> {ret_name}")
+        print(f"\n#{idx:02d} {badge} GESAMTPREIS: {d['total_price']:.2f} € pro Person{openjaw} [{d['pattern']}]")
+        if d['stopover_hub']:
+            print(f"    Reiseroute: {orig_name} -> {hub_name} ({d['stopover_days']} Tage) -> Ziel ({vn_entry} -> {vn_exit}, {d['vietnam_days']} Tage) -> {ret_name}")
+        else:
+            print(f"    Reiseroute: {orig_name} -> Ziel ({vn_entry} -> {vn_exit}, {d['vietnam_days']} Tage, ohne Stopover) -> {ret_name}")
         print(f"    Reisedaten: {d['outbound_date']} bis {d['return_arrival_date']}")
 
         # Parse raw legs if available
@@ -174,6 +177,33 @@ def main() -> int:
         help="Comma-separated list of airports to exclude (e.g. --exclude VIE or --exclude VIE,SZG)",
     )
     parser.add_argument(
+        "--double-stopover",
+        action="store_true",
+        help="Enable 4-leg DOUBLE_STOPOVER combinations (stopovers on both outbound and inbound)",
+    )
+    parser.add_argument(
+        "--multi-city-pricing",
+        action="store_true",
+        help="Also query combined multi-city through-fares for top candidate deals",
+    )
+    parser.add_argument(
+        "--no-benchmark",
+        action="store_true",
+        help="Skip 2-leg NO_STOPOVER benchmark combinations",
+    )
+    parser.add_argument(
+        "--export-analytics",
+        type=str,
+        default=None,
+        help="Stream-export Big-Data SQLite analytics tables to the specified directory (NDJSON/CSV)",
+    )
+    parser.add_argument(
+        "--export-format",
+        choices=["jsonl", "csv"],
+        default="jsonl",
+        help="Format for --export-analytics (default: jsonl)",
+    )
+    parser.add_argument(
         "--log-level",
         default=config.log_level,
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -212,6 +242,12 @@ def main() -> int:
         cfg.return_airports = [a for a in cfg.return_airports if a not in excluded]
         cfg.destination_airports = [a for a in cfg.destination_airports if a not in excluded]
         cfg.allowed_stopover_hubs = [h for h in cfg.allowed_stopover_hubs if h not in excluded]
+    if args.double_stopover:
+        cfg.include_double_stopover = True
+    if args.multi_city_pricing:
+        cfg.enable_multi_city_pricing = True
+    if args.no_benchmark:
+        cfg.include_no_stopover = False
 
     db = Database(cfg.sqlite_db_path)
 
@@ -222,6 +258,9 @@ def main() -> int:
 
     if args.status:
         show_database_status(db, cfg)
+        if args.export_analytics:
+            counts = db.export_analytics(args.export_analytics, fmt=args.export_format)
+            logger.info(f"Exported analytics tables ({args.export_format}) to {args.export_analytics}: {counts}")
         return 0
 
     logger.info("Initializing Flight Search Pipeline...")
@@ -277,6 +316,11 @@ def main() -> int:
                 logger.info("Top deals email sent successfully.")
     else:
         logger.info("No new deals or price drops detected since last run. No email dispatched.")
+
+    # Export Big-Data analytics tables if requested
+    if args.export_analytics:
+        counts = db.export_analytics(args.export_analytics, fmt=args.export_format)
+        logger.info(f"Exported analytics tables ({args.export_format}) to {args.export_analytics}: {counts}")
 
     # Show summary in terminal
     show_database_status(db)

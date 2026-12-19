@@ -9,6 +9,7 @@ import time
 from typing import List, Dict, Any, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from database.models import FlightLeg, FlightSegment, Itinerary
 from providers.base import FlightProvider
@@ -19,10 +20,14 @@ logger = logging.getLogger(__name__)
 class SerpApiFlightsProvider(FlightProvider):
     BASE_URL = "https://serpapi.com/search"
 
-    def __init__(self, api_key: str, max_retries: int = 3, timeout_seconds: int = 25):
+    def __init__(self, api_key: str, max_retries: int = 3, timeout_seconds: int = 25, pool_size: int = 64):
         self.api_key = api_key
         self.max_retries = max_retries
         self.timeout = timeout_seconds
+        self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
 
     def _query_api(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Executes HTTP request to SerpApi with retries and exponential backoff."""
@@ -37,7 +42,7 @@ class SerpApiFlightsProvider(FlightProvider):
 
         for attempt in range(1, self.max_retries + 1):
             try:
-                response = requests.get(self.BASE_URL, params=params, timeout=self.timeout)
+                response = self.session.get(self.BASE_URL, params=params, timeout=self.timeout)
                 if response.status_code == 200:
                     return response.json()
                 elif response.status_code == 429:
@@ -140,10 +145,62 @@ class SerpApiFlightsProvider(FlightProvider):
 
         return legs
 
+    def search_roundtrip(
+        self,
+        origin: str,
+        destination: str,
+        outbound_date: str,
+        return_date: str,
+    ) -> Optional[float]:
+        """Query SerpApi Google Flights for a round-trip fare (type=1)."""
+        params = {
+            "departure_id": origin,
+            "arrival_id": destination,
+            "outbound_date": outbound_date,
+            "return_date": return_date,
+            "type": "1",
+        }
+        data = self._query_api(params)
+        if not data:
+            return None
+        prices = [
+            float(group["price"])
+            for key in ("best_flights", "other_flights")
+            for group in (data.get(key) or [])
+            if group.get("price") is not None
+        ]
+        return min(prices) if prices else None
+
+    def search_multi_city_price(
+        self,
+        slices: List[Dict[str, str]],
+    ) -> Optional[float]:
+        """Query SerpApi Google Flights for a combined multi-city fare (type=3)."""
+        if not slices:
+            return None
+        import json as _json
+        multi_city_payload = [
+            {"departure_id": s["origin"], "arrival_id": s["destination"], "date": s["date"]}
+            for s in slices
+        ]
+        params = {
+            "type": "3",
+            "multi_city_json": _json.dumps(multi_city_payload),
+        }
+        data = self._query_api(params)
+        if not data:
+            return None
+        prices = [
+            float(group["price"])
+            for key in ("best_flights", "other_flights")
+            for group in (data.get(key) or [])
+            if group.get("price") is not None
+        ]
+        return min(prices) if prices else None
+
     def search_multi_city(
         self,
         slices: List[Dict[str, str]],
     ) -> List[Itinerary]:
         """SerpApi Google Flights multi-city search (type=3) or leg assembly."""
-        # Query legs and assemble
         return []

@@ -225,13 +225,37 @@ class SearchConfig:
     )
     stopover_max_distance_km: float = float(os.getenv("STOPOVER_MAX_DISTANCE_KM", "3000.0"))
     max_stopover_hubs: int = int(os.getenv("MAX_STOPOVER_HUBS", "10"))
-    analytics_batch_size: int = int(os.getenv("ANALYTICS_BATCH_SIZE", "500"))
+    analytics_batch_size: int = int(os.getenv("ANALYTICS_BATCH_SIZE", "2000"))
 
-    # Search planner step (days between sampled outbound departures to conserve API quota)
-    departure_step_days: int = int(os.getenv("SEARCH_DEPARTURE_STEP_DAYS", "3"))
+    # Exhaustive route pattern & pricing options
+    include_no_stopover: bool = (
+        os.getenv("INCLUDE_NO_STOPOVER", "true").lower() in ("true", "1", "yes")
+    )
+    include_hub_roundtrip: bool = (
+        os.getenv("INCLUDE_HUB_ROUNDTRIP", "true").lower() in ("true", "1", "yes")
+    )
+    include_double_stopover: bool = (
+        os.getenv("INCLUDE_DOUBLE_STOPOVER", "false").lower() in ("true", "1", "yes")
+    )
+    enable_roundtrip_pricing: bool = (
+        os.getenv("ENABLE_ROUNDTRIP_PRICING", "true").lower() in ("true", "1", "yes")
+    )
+    enable_multi_city_pricing: bool = (
+        os.getenv("ENABLE_MULTI_CITY_PRICING", "false").lower() in ("true", "1", "yes")
+    )
+    multi_city_top_candidates: int = int(os.getenv("MULTI_CITY_TOP_CANDIDATES", "25"))
+    max_leg_candidates_per_slice: int = int(os.getenv("MAX_LEG_CANDIDATES_PER_SLICE", "3"))
+    record_all_combination_observations: bool = (
+        os.getenv("RECORD_ALL_COMBINATION_OBSERVATIONS", "true").lower() in ("true", "1", "yes")
+    )
 
-    # Database
+    # Search planner step (1 = evaluate every departure day without skipping)
+    departure_step_days: int = int(os.getenv("SEARCH_DEPARTURE_STEP_DAYS", "1"))
+
+    # Database & SQLite performance tuning (optimized for multi-core Linux servers)
     sqlite_db_path: str = os.getenv("SQLITE_DB_PATH", "flights.db")
+    sqlite_cache_size_mb: int = int(os.getenv("SQLITE_CACHE_SIZE_MB", "256"))
+    sqlite_mmap_size_mb: int = int(os.getenv("SQLITE_MMAP_SIZE_MB", "1024"))
 
     # Logging
     log_level: str = os.getenv("LOG_LEVEL", "INFO")
@@ -239,8 +263,11 @@ class SearchConfig:
     # Cache TTL in hours
     cache_ttl_hours: int = int(os.getenv("CACHE_TTL_HOURS", "24"))
 
-    # Parallel workers for fetching flights
-    max_parallel_workers: int = int(os.getenv("MAX_PARALLEL_WORKERS", "8"))
+    # Parallel workers for I/O-bound flight fetching (defaults to 8x CPU cores, capped at 48 by default, max 128)
+    max_parallel_workers: int = int(
+        os.getenv("MAX_PARALLEL_WORKERS", str(min(48, max(16, (os.cpu_count() or 4) * 8))))
+    )
+    http_pool_size: int = int(os.getenv("HTTP_POOL_SIZE", "128"))
 
     # Email notification settings
     always_send_email: bool = os.getenv("ALWAYS_SEND_EMAIL", "true").lower() in ("true", "1", "yes")
