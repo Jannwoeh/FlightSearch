@@ -5,7 +5,7 @@ Sits cleanly on top of Database and SearchEngine without adding external web fra
 
 import csv
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -14,10 +14,11 @@ import logging
 import mimetypes
 import os
 import threading
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from config import config, SearchConfig
+from database.airport_catalog import DACH_ORIGIN_AIRPORTS
 from database.airport_names import get_airport_name
 from database.db import Database
 from engine.search_engine import SearchEngine
@@ -44,51 +45,133 @@ class DashboardState:
             "last_error": None,
         }
 
-    def start_background_search(
-        self,
-        provider_override: Optional[str] = None,
-        step_days: Optional[int] = None,
-        double_stopover: Optional[bool] = None,
-        multi_city_pricing: Optional[bool] = None,
-    ) -> Tuple[bool, str]:
-        """Launch a non-blocking dry-run search in a background thread."""
+    @staticmethod
+    def _normalize_iata_list(raw: Any, allow_all_dach: bool = False) -> List[str]:
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            tokens = [t.strip().upper() for t in raw.split(",") if t.strip()]
+        elif isinstance(raw, list):
+            tokens = [str(t).strip().upper() for t in raw if str(t).strip()]
+        else:
+            return []
+        result: List[str] = []
+        for token in tokens:
+            if allow_all_dach and token == "ALL_DACH":
+                for code in DACH_ORIGIN_AIRPORTS:
+                    if code not in result:
+                        result.append(code)
+            elif len(token) == 3 and token.isalpha() and token not in result:
+                result.append(token)
+        return result
+
+    def start_background_search(self, params: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
+        """Launch a non-blocking dry-run search in a background thread using the shared reusable SQLite cache."""
+        body = params or {}
         with self.run_lock:
             if self.search_status["running"]:
-                return False, "A search run is already in progress."
-            selected_provider = (provider_override or self.cfg.flight_provider or "mock").strip().lower()
+                return False, "Es läuft bereits ein Suchlauf."
+            selected_provider = str(body.get("provider") or self.cfg.flight_provider or "mock").strip().lower()
             if selected_provider not in ("mock", "direct", "serpapi", "tequila"):
-                return False, f"Unsupported provider '{selected_provider}'."
+                return False, f"Unbekannter Provider '{selected_provider}'."
+
+            origins = self._normalize_iata_list(body.get("origins"), allow_all_dach=True)
+            if not origins:
+                origins = list(self.cfg.origin_airports)
+
+            allow_different_return = body.get("allow_different_return", True)
+            returns = self._normalize_iata_list(body.get("returns"), allow_all_dach=True)
+            max_return_cap = 0 if allow_different_return else 1
+
+            destinations = self._normalize_iata_list(body.get("destinations"))
+            if not destinations:
+                destinations = list(self.cfg.destination_airports)
+
+            stopover_mode = str(body.get("stopover_mode") or ("auto" if self.cfg.auto_nearby_stopover_hubs else "custom")).lower()
+            auto_nearby = stopover_mode == "auto"
+            stopover_hubs = self._normalize_iata_list(body.get("stopover_hubs"))
+            if not auto_nearby and not stopover_hubs:
+                stopover_hubs = list(self.cfg.allowed_stopover_hubs)
+
+            try:
+                out_start = (
+                    date.fromisoformat(body["outbound_start_date"])
+                    if body.get("outbound_start_date")
+                    else self.cfg.outbound_start_date
+                )
+                out_end = (
+                    date.fromisoformat(body["outbound_end_date"])
+                    if body.get("outbound_end_date")
+                    else self.cfg.outbound_end_date
+                )
+                latest_ret = (
+                    date.fromisoformat(body["latest_return_arrival_date"])
+                    if body.get("latest_return_arrival_date")
+                    else self.cfg.latest_return_arrival_date
+                )
+            except ValueError as exc:
+                return False, f"Ungültiges Datumsformat: {exc}"
+
+            if out_start > out_end:
+                return False, "Startdatum muss vor oder gleich dem Enddatum liegen."
+
+            min_stay = max(1, int(body.get("min_stay_days") or self.cfg.min_vietnam_days))
+            max_stay = max(min_stay, int(body.get("max_stay_days") or self.cfg.max_vietnam_days))
+            min_stop = max(1, int(body.get("min_stopover_days") or self.cfg.min_stopover_days))
+            max_stop = max(min_stop, int(body.get("max_stopover_days") or self.cfg.max_stopover_days))
+            max_price = max(50.0, float(body.get("max_price_eur") or self.cfg.max_price_eur))
+            radius_km = max(300.0, float(body.get("stopover_radius_km") or self.cfg.stopover_max_distance_km))
+            step_days = max(1, int(body.get("step_days") or self.cfg.departure_step_days))
+            no_cache = bool(body.get("no_cache", False))
+
+            run_cfg = replace(
+                self.cfg,
+                flight_provider=selected_provider,
+                origin_airports=origins,
+                return_airports=returns,
+                destination_airports=destinations,
+                allowed_stopover_hubs=stopover_hubs,
+                auto_nearby_stopover_hubs=auto_nearby,
+                stopover_max_distance_km=radius_km,
+                require_destination_open_jaw=bool(
+                    body.get("require_open_jaw", self.cfg.require_destination_open_jaw)
+                ),
+                max_return_airports_per_origin=max_return_cap,
+                outbound_start_date=out_start,
+                outbound_end_date=out_end,
+                latest_return_arrival_date=latest_ret,
+                min_vietnam_days=min_stay,
+                max_vietnam_days=max_stay,
+                min_stopover_days=min_stop,
+                max_stopover_days=max_stop,
+                max_price_eur=max_price,
+                departure_step_days=step_days,
+                include_no_stopover=bool(body.get("include_no_stopover", self.cfg.include_no_stopover)),
+                include_hub_roundtrip=bool(body.get("include_hub_roundtrip", self.cfg.include_hub_roundtrip)),
+                include_double_stopover=bool(body.get("include_double_stopover", self.cfg.include_double_stopover)),
+                enable_multi_city_pricing=bool(
+                    body.get("enable_multi_city_pricing", self.cfg.enable_multi_city_pricing)
+                ),
+            )
 
             self.search_status.update({
                 "running": True,
                 "started_at": datetime.now().isoformat(),
                 "finished_at": None,
                 "provider": selected_provider,
+                "active_route": f"{','.join(origins[:5])}{'…' if len(origins) > 5 else ''} → {','.join(destinations)}",
                 "last_error": None,
             })
 
         def _worker() -> None:
             worker_db: Optional[Database] = None
             try:
-                run_cfg = replace(
-                    self.cfg,
-                    flight_provider=selected_provider,
-                    departure_step_days=max(1, int(step_days)) if step_days else self.cfg.departure_step_days,
-                    include_double_stopover=(
-                        bool(double_stopover) if double_stopover is not None else self.cfg.include_double_stopover
-                    ),
-                    enable_multi_city_pricing=(
-                        bool(multi_city_pricing)
-                        if multi_city_pricing is not None
-                        else self.cfg.enable_multi_city_pricing
-                    ),
-                )
                 worker_db = Database(
                     run_cfg.sqlite_db_path,
                     cache_size_mb=run_cfg.sqlite_cache_size_mb,
                     mmap_size_mb=run_cfg.sqlite_mmap_size_mb,
                 )
-                engine = SearchEngine(cfg=run_cfg, db=worker_db)
+                engine = SearchEngine(cfg=run_cfg, db=worker_db, no_cache=no_cache)
                 deals, _ = engine.execute_search(max_deals=50)
                 with self.run_lock:
                     self.search_status.update({
@@ -111,7 +194,10 @@ class DashboardState:
 
         thread = threading.Thread(target=_worker, name="flightsearch-web-run", daemon=True)
         thread.start()
-        return True, f"Started background search with provider '{selected_provider}'."
+        return (
+            True,
+            f"Suchlauf gestartet ({len(origins)} Abflughäfen → {','.join(destinations)}, Provider: {selected_provider}).",
+        )
 
 
 class FlightDashboardHTTPServer(ThreadingHTTPServer):
@@ -171,10 +257,47 @@ class FlightDashboardHandler(BaseHTTPRequestHandler):
         val = vals[0].strip()
         return val if val != "" else default
 
+    def _handle_config(self) -> None:
+        state = self.server.state
+        with state.db_lock:
+            catalog = state.db.get_airport_catalog_grouped()
+            cache_stats = state.db.get_cache_stats()
+
+        cfg = state.cfg
+        self._send_json({
+            "catalog": catalog,
+            "cache_stats": cache_stats,
+            "defaults": {
+                "provider": cfg.flight_provider,
+                "origins": cfg.origin_airports,
+                "returns": cfg.return_airports,
+                "destinations": cfg.destination_airports,
+                "require_open_jaw": cfg.require_destination_open_jaw,
+                "allow_different_return": cfg.max_return_airports_per_origin == 0,
+                "stopover_mode": "auto" if cfg.auto_nearby_stopover_hubs else "custom",
+                "stopover_hubs": cfg.allowed_stopover_hubs,
+                "stopover_radius_km": cfg.stopover_max_distance_km,
+                "outbound_start_date": cfg.outbound_start_date.isoformat(),
+                "outbound_end_date": cfg.outbound_end_date.isoformat(),
+                "latest_return_arrival_date": cfg.latest_return_arrival_date.isoformat(),
+                "min_stay_days": cfg.min_vietnam_days,
+                "max_stay_days": cfg.max_vietnam_days,
+                "min_stopover_days": cfg.min_stopover_days,
+                "max_stopover_days": cfg.max_stopover_days,
+                "max_price_eur": cfg.max_price_eur,
+                "step_days": cfg.departure_step_days,
+                "include_no_stopover": cfg.include_no_stopover,
+                "include_hub_roundtrip": cfg.include_hub_roundtrip,
+                "include_double_stopover": cfg.include_double_stopover,
+                "enable_multi_city_pricing": cfg.enable_multi_city_pricing,
+            },
+        })
+
     def _handle_summary(self) -> None:
         state = self.server.state
         with state.db_lock:
             analytics = state.db.get_analytics_summary()
+            cache_stats = state.db.get_cache_stats()
             best_deals = state.db.get_best_deals(max_price=999999.0, limit=1)
             top_deals = state.db.query_deals_filtered(max_price=state.cfg.top_deal_price_eur, limit=500)
             all_deals = state.db.query_deals_filtered(max_price=state.cfg.max_price_eur, limit=500)
@@ -197,10 +320,14 @@ class FlightDashboardHandler(BaseHTTPRequestHandler):
                 "roundtrip_price_observations": analytics["roundtrip_price_observations"],
                 "combination_observations": analytics["combination_observations"],
                 "airports_total": analytics["airports_total"],
+                "cached_legs": cache_stats["cached_legs"],
+                "cached_roundtrips": cache_stats["cached_roundtrips"],
+                "cached_total": cache_stats["cached_total"],
                 "max_price_eur": state.cfg.max_price_eur,
                 "top_deal_price_eur": state.cfg.top_deal_price_eur,
             },
             "analytics": analytics,
+            "cache_stats": cache_stats,
             "filter_options": filter_options,
             "recent_runs": recent_runs,
             "search_status": search_status,
@@ -287,12 +414,18 @@ class FlightDashboardHandler(BaseHTTPRequestHandler):
         if path == "/" or path == "/index.html":
             self._send_static_file("index.html")
             return
+        if path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.end_headers()
+            return
         if path.startswith("/static/"):
             self._send_static_file(path[len("/static/"):])
             return
 
         try:
-            if path == "/api/summary":
+            if path == "/api/config":
+                self._handle_config()
+            elif path == "/api/summary":
                 self._handle_summary()
             elif path == "/api/deals":
                 self._handle_deals(qs)
@@ -339,12 +472,7 @@ class FlightDashboardHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
                 return
 
-        started, msg = self.server.state.start_background_search(
-            provider_override=body_data.get("provider"),
-            step_days=body_data.get("step_days"),
-            double_stopover=body_data.get("double_stopover"),
-            multi_city_pricing=body_data.get("multi_city_pricing"),
-        )
+        started, msg = self.server.state.start_background_search(body_data)
         status = HTTPStatus.ACCEPTED if started else HTTPStatus.CONFLICT
         self._send_json({"started": started, "message": msg}, status=status)
 

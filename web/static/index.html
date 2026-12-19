@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FlightSearch — Multi-City &amp; Big-Data Dashboard</title>
+  <title>FlightSearch — Flugsuche &amp; Preis-Analyse</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -13,54 +13,193 @@
         <span class="brand-icon">✈️</span>
         <div>
           <h1>FlightSearch</h1>
-          <p class="subtitle">Multi-City, Open-Jaw &amp; Big-Data Analytics</p>
+          <p class="subtitle">Multi-City-Flugsuche, Stopover-Kombinationen &amp; Preis-Analyse</p>
         </div>
       </div>
 
       <div class="topbar-actions">
         <div id="runStatusBadge" class="status-pill status-idle">Bereit</div>
-        <select id="runProviderSelect" class="select-compact" title="Provider für Hintergrund-Suchlauf">
-          <option value="mock">Provider: Mock (Demo)</option>
-          <option value="direct">Provider: Direct Google Flights</option>
-          <option value="serpapi">Provider: SerpApi</option>
-          <option value="tequila">Provider: Kiwi Tequila</option>
-        </select>
-        <button id="btnStartSearch" class="btn btn-primary">▶ Suchlauf starten</button>
-        <button id="btnRefresh" class="btn btn-ghost" title="Daten aktualisieren">↻</button>
+        <button id="btnRefresh" class="btn btn-ghost" title="Daten aktualisieren">↻ Aktualisieren</button>
       </div>
     </header>
 
-    <section class="kpi-grid" id="kpiGrid">
+    <section class="kpi-grid">
       <div class="kpi-card">
-        <span class="kpi-label">Günstigster Deal</span>
+        <span class="kpi-label">Günstigstes Angebot</span>
         <strong class="kpi-value accent-green" id="kpiCheapest">—</strong>
         <span class="kpi-sub" id="kpiBudgetSub">Budget-Limit: —</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">Top-Deals (&le; Zielpreis)</span>
+        <span class="kpi-label">Top-Angebote</span>
         <strong class="kpi-value accent-blue" id="kpiTopDeals">—</strong>
-        <span class="kpi-sub" id="kpiValidDealsSub">Gültige Deals gesamt: —</span>
+        <span class="kpi-sub" id="kpiValidDealsSub">Alle gespeicherten Angebote: —</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">Evaluierte Kombinationen</span>
-        <strong class="kpi-value" id="kpiCombos">—</strong>
-        <span class="kpi-sub" id="kpiAirportsSub">Flughäfen im Katalog: —</span>
+        <span class="kpi-label">Strecken im Cache (wiederverwendbar)</span>
+        <strong class="kpi-value accent-amber" id="kpiCached">—</strong>
+        <span class="kpi-sub" id="kpiCachedSub">Werden bei neuen Anfragen direkt genutzt</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">Big-Data Beobachtungen</span>
-        <strong class="kpi-value accent-purple" id="kpiObs">—</strong>
-        <span class="kpi-sub" id="kpiObsSub">Legs / Roundtrips / Combos</span>
+        <span class="kpi-label">Ausgewertete Kombinationen</span>
+        <strong class="kpi-value accent-purple" id="kpiCombos">—</strong>
+        <span class="kpi-sub" id="kpiObsSub">Big-Data-Beobachtungen: —</span>
       </div>
     </section>
 
     <nav class="tabs">
-      <button class="tab-btn active" data-tab="deals">🔥 Top-Kombinationen</button>
-      <button class="tab-btn" data-tab="analytics">📊 Big-Data Analytics</button>
-      <button class="tab-btn" data-tab="export">📦 Export &amp; DuckDB</button>
+      <button class="tab-btn active" data-tab="search">🔍 Neue Suche konfigurieren</button>
+      <button class="tab-btn" data-tab="deals">✈️ Gefundene Angebote</button>
+      <button class="tab-btn" data-tab="analytics">📊 Preis-Analyse</button>
+      <button class="tab-btn" data-tab="export">📦 Daten-Export</button>
     </nav>
 
-    <!-- TAB 1: DEALS -->
-    <main id="tab-deals" class="tab-panel active">
+    <!-- TAB 1: SEARCH CONFIGURATOR -->
+    <main id="tab-search" class="tab-panel active">
+      <div class="cache-banner" id="cacheBanner">
+        ♻️ <strong>Gemeinsamer Strecken-Speicher aktiv:</strong> Einmal geladene Flugpreise werden in SQLite gespeichert und bei jeder neuen Anfrage automatisch wiederverwendet — nur fehlende Strecken werden neu abgefragt.
+      </div>
+
+      <div class="config-grid">
+        <!-- Step 1: Origins -->
+        <section class="panel-card">
+          <div class="panel-header">
+            <h3>1. Abflughäfen wählen</h3>
+            <div class="preset-row">
+              <button type="button" id="btnSelectAllDach" class="btn btn-primary btn-sm">Alle 25 DACH</button>
+              <button type="button" id="btnSelectSouthDe" class="btn btn-ghost btn-sm">Süd-DE &amp; AT</button>
+              <button type="button" id="btnClearOrigins" class="btn btn-ghost btn-sm">Leeren</button>
+            </div>
+          </div>
+          <p class="helper-text">Wähle alle Flughäfen, von denen du abfliegen möchtest:</p>
+          <div id="originChips" class="chip-grid"></div>
+          <div class="inline-field">
+            <label for="customOrigins">Weitere Abflughäfen (IATA, kommagetrennt):</label>
+            <input id="customOrigins" type="text" placeholder="z. B. AMS, PRG, LUX" />
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="chkAllowDiffReturn" checked />
+            <span>Rückflug darf an einem anderen ausgewählten Flughafen landen (Gabelflug)</span>
+          </label>
+        </section>
+
+        <!-- Step 2: Destinations & Stopovers -->
+        <section class="panel-card">
+          <div class="panel-header">
+            <h3>2. Reiseziel &amp; Zwischenstopps</h3>
+            <div class="preset-row">
+              <button type="button" id="btnPresetVietnam" class="btn btn-ghost btn-sm">Vietnam (HAN/SGN)</button>
+              <button type="button" id="btnPresetJapan" class="btn btn-ghost btn-sm">Japan (NRT/KIX)</button>
+            </div>
+          </div>
+          <p class="helper-text">Zielflughäfen (1 Flughafen = Hin &amp; Rück, ≥ 2 = Gabelflug möglich):</p>
+          <div id="destChips" class="chip-grid"></div>
+          <div class="inline-field">
+            <label for="customDests">Beliebige andere Zielflughäfen (IATA):</label>
+            <input id="customDests" type="text" placeholder="z. B. DPS, BKK, JFK, SYD" />
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="chkOpenJaw" checked />
+            <span>Gabelflug am Ziel erzwingen (Einreise &ne; Ausreise bei mehreren Zielen)</span>
+          </label>
+
+          <hr class="divider" />
+
+          <div class="panel-header compact">
+            <h4>Zwischenstopp-Städte (Stopover)</h4>
+            <select id="cfgStopoverMode" class="select-compact">
+              <option value="custom">Ausgewählte Städte</option>
+              <option value="auto">Automatisch nahe am Ziel (Geo-Radius)</option>
+            </select>
+          </div>
+          <div id="stopoverRadiusWrap" class="inline-field hidden">
+            <label for="cfgStopoverRadius">Max. Entfernung zum Reiseziel (km):</label>
+            <input id="cfgStopoverRadius" type="number" min="300" max="6000" step="100" value="3000" />
+          </div>
+          <div id="stopoverChipsWrap">
+            <div id="hubChips" class="chip-grid"></div>
+            <div class="inline-field">
+              <label for="customHubs">Weitere Zwischenstopp-Städte (IATA):</label>
+              <input id="customHubs" type="text" placeholder="z. B. ICN, NRT, IST" />
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Step 3: Dates, Durations & Launch -->
+      <section class="panel-card">
+        <div class="panel-header">
+          <h3>3. Zeitraum, Dauer, Budget &amp; Start</h3>
+          <span class="muted" id="selectionSummary">Auswahl wird geladen…</span>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="cfgStartDate">Hinflug frühestens</label>
+            <input id="cfgStartDate" type="date" />
+          </div>
+          <div class="field">
+            <label for="cfgEndDate">Hinflug spätestens</label>
+            <input id="cfgEndDate" type="date" />
+          </div>
+          <div class="field">
+            <label for="cfgLatestReturn">Späteste Rückkehr</label>
+            <input id="cfgLatestReturn" type="date" />
+          </div>
+          <div class="field">
+            <label for="cfgMaxPrice">Maximalpreis (&euro; p.P.)</label>
+            <input id="cfgMaxPrice" type="number" min="100" max="5000" step="25" value="800" />
+          </div>
+          <div class="field">
+            <label for="cfgMinStay">Tage am Ziel (Min)</label>
+            <input id="cfgMinStay" type="number" min="1" max="60" value="12" />
+          </div>
+          <div class="field">
+            <label for="cfgMaxStay">Tage am Ziel (Max)</label>
+            <input id="cfgMaxStay" type="number" min="1" max="60" value="14" />
+          </div>
+          <div class="field">
+            <label for="cfgMinStop">Tage Zwischenstopp (Min)</label>
+            <input id="cfgMinStop" type="number" min="1" max="14" value="3" />
+          </div>
+          <div class="field">
+            <label for="cfgMaxStop">Tage Zwischenstopp (Max)</label>
+            <input id="cfgMaxStop" type="number" min="1" max="14" value="4" />
+          </div>
+          <div class="field">
+            <label for="cfgStepDays">Abflugtage prüfen</label>
+            <select id="cfgStepDays">
+              <option value="1">Jeden Tag (vollständig)</option>
+              <option value="2">Jeden 2. Tag</option>
+              <option value="3">Jeden 3. Tag (schneller)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="cfgProvider">Datenquelle (Provider)</label>
+            <select id="cfgProvider">
+              <option value="direct">Google Flights (Live, kostenlos)</option>
+              <option value="mock">Offline-Demo (Mock, sofort)</option>
+              <option value="serpapi">SerpApi (mit API-Key)</option>
+              <option value="tequila">Kiwi Tequila (mit API-Key)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="options-row">
+          <label class="check-row"><input type="checkbox" id="chkIncNoStop" checked /><span>Ohne Zwischenstopp als Vergleich prüfen</span></label>
+          <label class="check-row"><input type="checkbox" id="chkIncHubRt" checked /><span>Hin &amp; Rück über denselben Hub (Round-Trip)</span></label>
+          <label class="check-row"><input type="checkbox" id="chkIncDouble" /><span>Doppel-Stopover (Hin- &amp; Rückweg)</span></label>
+          <label class="check-row"><input type="checkbox" id="chkIncMultiCity" /><span>Durchgangstarife (Multi-City) vergleichen</span></label>
+        </div>
+
+        <div class="launch-row">
+          <button type="button" id="btnStartConfiguredSearch" class="btn btn-primary btn-lg">▶ Suche starten</button>
+          <span class="muted" id="launchFeedback"></span>
+        </div>
+      </section>
+    </main>
+
+    <!-- TAB 2: DEALS -->
+    <main id="tab-deals" class="tab-panel">
       <section class="filter-bar">
         <div class="filter-group">
           <label for="fOrigin">Abflug</label>
@@ -71,31 +210,31 @@
           <select id="fReturn"><option value="">Alle</option></select>
         </div>
         <div class="filter-group">
-          <label for="fHub">Stopover-Hub</label>
+          <label for="fHub">Zwischenstopp-Stadt</label>
           <select id="fHub">
             <option value="">Alle</option>
-            <option value="NONE">Ohne Stopover</option>
+            <option value="NONE">Ohne Zwischenstopp</option>
           </select>
         </div>
         <div class="filter-group">
-          <label for="fPattern">Pattern</label>
+          <label for="fPattern">Reise-Art</label>
           <select id="fPattern">
-            <option value="">Alle Patterns</option>
-            <option value="NO_STOPOVER">NO_STOPOVER (2 Legs)</option>
-            <option value="STOPOVER_OUTBOUND">STOPOVER_OUTBOUND (3 Legs)</option>
-            <option value="STOPOVER_INBOUND">STOPOVER_INBOUND (3 Legs)</option>
-            <option value="HUB_ROUNDTRIP">HUB_ROUNDTRIP (4 Legs)</option>
-            <option value="DOUBLE_STOPOVER">DOUBLE_STOPOVER (4 Legs)</option>
+            <option value="">Alle Reise-Arten</option>
+            <option value="NO_STOPOVER">Ohne Zwischenstopp (2 Flüge)</option>
+            <option value="STOPOVER_OUTBOUND">Zwischenstopp Hinweg (3 Flüge)</option>
+            <option value="STOPOVER_INBOUND">Zwischenstopp Rückweg (3 Flüge)</option>
+            <option value="HUB_ROUNDTRIP">Hin &amp; Rück über selben Hub (4 Flüge)</option>
+            <option value="DOUBLE_STOPOVER">Doppel-Stopover (4 Flüge)</option>
           </select>
         </div>
         <div class="filter-group">
-          <label for="fPricing">Tarifmodell</label>
+          <label for="fPricing">Buchungsart</label>
           <select id="fPricing">
-            <option value="">Alle Modelle</option>
-            <option value="ONE_WAY_SUM">ONE_WAY_SUM</option>
-            <option value="ROUNDTRIP_HUB_COMBO">ROUNDTRIP_HUB_COMBO</option>
-            <option value="ROUNDTRIP_DIRECT">ROUNDTRIP_DIRECT</option>
-            <option value="MULTI_CITY_TICKET">MULTI_CITY_TICKET</option>
+            <option value="">Alle Buchungsarten</option>
+            <option value="ONE_WAY_SUM">Einzeltickets (One-Way)</option>
+            <option value="ROUNDTRIP_HUB_COMBO">Hin-&amp;-Rückflug zum Hub + Zubringer</option>
+            <option value="ROUNDTRIP_DIRECT">Direkter Hin-&amp;-Rückflug</option>
+            <option value="MULTI_CITY_TICKET">Multi-City-Ticket (1 Buchung)</option>
           </select>
         </div>
         <div class="filter-group">
@@ -109,20 +248,20 @@
       </section>
 
       <div class="section-header">
-        <h2 id="dealsHeading">Gefundene Flugkombinationen</h2>
-        <span class="muted" id="dealsCountLabel">Lade...</span>
+        <h2>Beste Flugkombinationen</h2>
+        <span class="muted" id="dealsCountLabel">Lade…</span>
       </div>
 
       <div id="dealsList" class="deals-list"></div>
     </main>
 
-    <!-- TAB 2: BIG-DATA ANALYTICS -->
+    <!-- TAB 3: BIG-DATA ANALYTICS -->
     <main id="tab-analytics" class="tab-panel">
       <div class="analytics-grid">
         <section class="panel-card">
           <div class="panel-header">
-            <h3>Preisvergleich nach Pattern &amp; Tarifmodell</h3>
-            <span class="muted">Quelle: v_pattern_price_comparison</span>
+            <h3>Preisvergleich nach Reise-Art &amp; Buchungsart</h3>
+            <span class="muted">Min / Durchschnitt / Ersparnis</span>
           </div>
           <div id="patternChart" class="chart-box"></div>
           <div id="patternTableWrap" class="table-wrap"></div>
@@ -130,46 +269,45 @@
 
         <section class="panel-card">
           <div class="panel-header">
-            <h3>Stopover-Hub-Ranking (Geo-Analytics)</h3>
-            <span class="muted">Quelle: v_stopover_hub_analytics</span>
+            <h3>Günstigste Zwischenstopp-Städte</h3>
+            <span class="muted">Geo-Auswertung aller Kombinationen</span>
           </div>
           <div id="hubChart" class="chart-box"></div>
           <div id="hubTableWrap" class="table-wrap"></div>
         </section>
       </div>
 
-      <section class="panel-card full-width">
+      <section class="panel-card">
         <div class="panel-header">
           <h3>Preisentwicklung nach Abflugdatum</h3>
           <select id="trendPatternSelect" class="select-compact">
-            <option value="">Alle Patterns kombiniert</option>
-            <option value="NO_STOPOVER">NO_STOPOVER</option>
-            <option value="STOPOVER_OUTBOUND">STOPOVER_OUTBOUND</option>
-            <option value="STOPOVER_INBOUND">STOPOVER_INBOUND</option>
-            <option value="HUB_ROUNDTRIP">HUB_ROUNDTRIP</option>
-            <option value="DOUBLE_STOPOVER">DOUBLE_STOPOVER</option>
+            <option value="">Alle Reise-Arten kombiniert</option>
+            <option value="NO_STOPOVER">Ohne Zwischenstopp</option>
+            <option value="STOPOVER_OUTBOUND">Zwischenstopp Hinweg</option>
+            <option value="STOPOVER_INBOUND">Zwischenstopp Rückweg</option>
+            <option value="HUB_ROUNDTRIP">Hin &amp; Rück über Hub</option>
+            <option value="DOUBLE_STOPOVER">Doppel-Stopover</option>
           </select>
         </div>
         <div id="trendChart" class="chart-box chart-tall"></div>
       </section>
     </main>
 
-    <!-- TAB 3: EXPORT & DUCKDB -->
+    <!-- TAB 4: EXPORT -->
     <main id="tab-export" class="tab-panel">
-      <section class="panel-card full-width">
+      <section class="panel-card">
         <div class="panel-header">
-          <h3>Streaming-Export für Big-Data-Pipelines</h3>
-          <span class="muted">O(chunk_size) RAM — direkt lesbar mit DuckDB, Polars, Spark &amp; Pandas</span>
+          <h3>Streaming-Export für Big-Data-Analysen</h3>
+          <span class="muted">Direkt nutzbar mit DuckDB, Polars, Spark, Pandas &amp; Excel</span>
         </div>
         <div id="exportGrid" class="export-grid"></div>
       </section>
 
-      <section class="panel-card full-width">
+      <section class="panel-card">
         <div class="panel-header">
-          <h3>DuckDB Quickstart (SQL direkt auf Export-Dateien)</h3>
+          <h3>DuckDB Beispiel-Abfrage</h3>
         </div>
-        <pre class="code-block"><code>-- Beispiel: Top-Stopover-Hubs &amp; Ersparnis durch Round-Trip-Tarife direkt analysieren
-SELECT pattern, pricing_mode,
+        <pre class="code-block"><code>SELECT pattern, pricing_mode,
        COUNT(*) AS combos,
        ROUND(MIN(effective_total_price), 2) AS min_eur,
        ROUND(AVG(one_way_total_price - effective_total_price), 2) AS avg_savings_eur

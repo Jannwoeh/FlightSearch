@@ -119,6 +119,58 @@ class TestWebDashboard(unittest.TestCase):
             urllib.request.urlopen(f"{self.base_url}/api/export?table=sqlite_master&format=jsonl", timeout=5)
         self.assertEqual(ctx.exception.code, 400)
 
+    def test_config_endpoint_and_custom_search_reuses_shared_cache(self):
+        import time
+
+        cfg_data = self._get_json("/api/config")
+        origin_codes = {a["iata"] for a in cfg_data["catalog"]["origins"]}
+        self.assertIn("FRA", origin_codes)
+        self.assertIn("ZRH", origin_codes)
+        self.assertIn("VIE", origin_codes)
+        self.assertGreaterEqual(len(origin_codes), 25)
+        self.assertIn("cached_legs", cfg_data["cache_stats"])
+
+        # Launch a custom search via POST /api/search/run with mock provider
+        payload = json.dumps({
+            "provider": "mock",
+            "origins": ["MUC"],
+            "destinations": ["NRT"],
+            "stopover_mode": "custom",
+            "stopover_hubs": ["ICN"],
+            "outbound_start_date": "2027-08-05",
+            "outbound_end_date": "2027-08-05",
+            "latest_return_arrival_date": "2027-08-29",
+            "min_stay_days": 12,
+            "max_stay_days": 12,
+            "min_stopover_days": 3,
+            "max_stopover_days": 3,
+            "max_price_eur": 900.0,
+            "step_days": 10,
+            "no_cache": False,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/api/search/run",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 202)
+
+        # Wait for background run to complete
+        for _ in range(50):
+            status = self._get_json("/api/search/status")
+            if not status["running"]:
+                break
+            time.sleep(0.1)
+
+        self.assertFalse(status["running"])
+        self.assertIsNone(status["last_error"])
+
+        # Verify legs were persisted into shared reusable cache
+        summary = self._get_json("/api/summary")
+        self.assertGreater(summary["kpis"]["cached_legs"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

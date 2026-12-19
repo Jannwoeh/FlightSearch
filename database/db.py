@@ -952,6 +952,51 @@ class Database:
             opts[key] = [row[0] for row in cursor.fetchall()]
         return opts
 
+    def get_airport_catalog_grouped(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Return airports grouped into DACH origins, stopover hubs, and destination candidates."""
+        cursor = self._conn.cursor()
+        cursor.execute("""
+            SELECT iata, name, city, country, region, is_origin_candidate, is_stopover_hub
+            FROM airports
+            ORDER BY country ASC, city ASC, iata ASC
+        """)
+        origins: List[Dict[str, Any]] = []
+        hubs: List[Dict[str, Any]] = []
+        destinations: List[Dict[str, Any]] = []
+        for row in cursor.fetchall():
+            rec = dict(row)
+            if rec["is_origin_candidate"]:
+                origins.append(rec)
+            else:
+                destinations.append(rec)
+            if rec["is_stopover_hub"]:
+                hubs.append(rec)
+        return {
+            "origins": origins,
+            "hubs": hubs,
+            "destinations": destinations,
+        }
+
+    def get_cache_stats(self) -> Dict[str, int]:
+        """Return count of active (non-expired) reusable cached legs and round-trip fares."""
+        now_iso = datetime.now().isoformat()
+        cursor = self._conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) AS cnt FROM search_cache WHERE expires_at > ? AND cache_key LIKE 'leg:%'",
+            (now_iso,),
+        )
+        cached_legs = cursor.fetchone()["cnt"]
+        cursor.execute(
+            "SELECT COUNT(*) AS cnt FROM search_cache WHERE expires_at > ? AND cache_key LIKE 'rt:%'",
+            (now_iso,),
+        )
+        cached_roundtrips = cursor.fetchone()["cnt"]
+        return {
+            "cached_legs": cached_legs,
+            "cached_roundtrips": cached_roundtrips,
+            "cached_total": cached_legs + cached_roundtrips,
+        }
+
     def iter_table_chunks(self, table_name: str, chunk_size: int = 2000):
         """Yield (column_names, rows_batch) chunks for O(chunk_size) streaming HTTP/file exports."""
         if table_name not in self.EXPORTABLE_TABLES:
