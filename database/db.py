@@ -17,9 +17,16 @@ logger = logging.getLogger(__name__)
 
 
 class Database:
-    def __init__(self, db_path: str = "flights.db"):
+    def __init__(
+        self,
+        db_path: str = "flights.db",
+        cache_size_mb: Optional[int] = None,
+        mmap_size_mb: Optional[int] = None,
+    ):
         self.db_path = db_path
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.cache_size_mb = cache_size_mb if cache_size_mb is not None else int(os.getenv("SQLITE_CACHE_SIZE_MB", "256"))
+        self.mmap_size_mb = mmap_size_mb if mmap_size_mb is not None else int(os.getenv("SQLITE_MMAP_SIZE_MB", "1024"))
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         self._init_db()
 
@@ -38,11 +45,17 @@ class Database:
         """Create tables and indices if they do not exist."""
         cursor = self._conn.cursor()
 
-        # Performance tuning for SQLite (analytical / batch workload)
+        # Performance tuning for SQLite (multi-core Linux / Big-Data batch workload)
+        cache_kb = max(16, self.cache_size_mb) * 1024
+        mmap_bytes = max(0, self.mmap_size_mb) * 1024 * 1024
         cursor.execute("PRAGMA journal_mode = WAL")
         cursor.execute("PRAGMA synchronous = NORMAL")
         cursor.execute("PRAGMA temp_store = MEMORY")
-        cursor.execute("PRAGMA cache_size = -16000")
+        cursor.execute(f"PRAGMA cache_size = -{cache_kb}")
+        if mmap_bytes > 0:
+            cursor.execute(f"PRAGMA mmap_size = {mmap_bytes}")
+        cursor.execute("PRAGMA busy_timeout = 30000")
+        cursor.execute("PRAGMA wal_autocheckpoint = 4000")
 
         # Deals table
         cursor.execute("""
@@ -428,7 +441,7 @@ class Database:
                 return None
         return None
 
-    def set_cached_search(self, cache_key: str, data: Any, ttl_hours: int = 12) -> None:
+    def set_cached_search(self, cache_key: str, data: Any, ttl_hours: int = 12, commit: bool = True) -> None:
         """Store search result into cache with TTL."""
         now = datetime.now()
         created_at = now.isoformat()
@@ -440,7 +453,30 @@ class Database:
             INSERT OR REPLACE INTO search_cache (cache_key, cached_data, created_at, expires_at)
             VALUES (?, ?, ?, ?)
         """, (cache_key, data_json, created_at, expires_at))
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
+
+    def set_cached_search_batch(
+        self,
+        entries: Sequence[Tuple[str, Any]],
+        ttl_hours: int = 12,
+        commit: bool = True,
+    ) -> int:
+        """Batch-store multiple search cache entries in a single transaction to eliminate per-leg fsync stalls."""
+        if not entries:
+            return 0
+        now = datetime.now()
+        created_at = now.isoformat()
+        expires_at = (now + timedelta(hours=ttl_hours)).isoformat()
+        rows = [(k, json.dumps(v), created_at, expires_at) for k, v in entries]
+        cursor = self._conn.cursor()
+        cursor.executemany("""
+            INSERT OR REPLACE INTO search_cache (cache_key, cached_data, created_at, expires_at)
+            VALUES (?, ?, ?, ?)
+        """, rows)
+        if commit:
+            self._conn.commit()
+        return len(rows)
 
     def clear_cache(self) -> int:
         """Clear all search cache entries immediately."""

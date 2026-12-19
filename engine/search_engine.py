@@ -48,8 +48,8 @@ class SearchEngine:
         self.filters = filters if filters is not None else DEFAULT_FILTER_PIPELINE
         self.no_cache = no_cache
         self._mem_cache: Dict[str, List[FlightLeg]] = {}
-        self._allowed_cache: Dict[str, List[FlightLeg]] = {}
-        self._rt_cache: Dict[str, Optional[float]] = {}
+        self._allowed_cache: Dict[LegSpec, List[FlightLeg]] = {}
+        self._rt_cache: Dict[RoundTripSpec, Optional[float]] = {}
         self._mc_cache: Dict[str, Optional[float]] = {}
 
     @staticmethod
@@ -99,12 +99,12 @@ class SearchEngine:
 
     def _allowed_legs_sorted(self, leg_spec: LegSpec) -> List[FlightLeg]:
         """Return policy-compliant FlightLegs for a (origin, dest, date) spec sorted by price ascending."""
-        cache_key = f"leg:{leg_spec[0]}:{leg_spec[1]}:{leg_spec[2]}"
-        if cache_key in self._allowed_cache:
-            return self._allowed_cache[cache_key]
+        cached = self._allowed_cache.get(leg_spec)
+        if cached is not None:
+            return cached
         legs = self._get_or_query_leg(*leg_spec)
         allowed = sorted((leg for leg in legs if self._is_leg_allowed(leg)), key=lambda x: x.price)
-        self._allowed_cache[cache_key] = allowed
+        self._allowed_cache[leg_spec] = allowed
         return allowed
 
     def _cheapest_allowed_leg(self, leg_spec: LegSpec) -> Optional[FlightLeg]:
@@ -137,17 +137,17 @@ class SearchEngine:
             return []
 
     def _get_cached_roundtrip(self, rt_spec: Optional[RoundTripSpec]) -> Optional[float]:
-        """Lookup prefetched round-trip fare from memory/SQLite cache."""
+        """Lookup prefetched round-trip fare from memory/SQLite cache using tuple key fast-path."""
         if rt_spec is None or not self.cfg.enable_roundtrip_pricing:
             return None
-        cache_key = f"rt:{rt_spec[0]}:{rt_spec[1]}:{rt_spec[2]}:{rt_spec[3]}"
-        if cache_key in self._rt_cache:
-            return self._rt_cache[cache_key]
+        if rt_spec in self._rt_cache:
+            return self._rt_cache[rt_spec]
         if not self.no_cache:
+            cache_key = f"rt:{rt_spec[0]}:{rt_spec[1]}:{rt_spec[2]}:{rt_spec[3]}"
             cached = self.db.get_cached_search(cache_key)
             if isinstance(cached, dict) and "price" in cached:
                 val = float(cached["price"]) if cached["price"] is not None else None
-                self._rt_cache[cache_key] = val
+                self._rt_cache[rt_spec] = val
                 return val
         return None
 
@@ -193,7 +193,7 @@ class SearchEngine:
             logger.info(f"All required {stage_label} already present in local cache.")
             return
 
-        workers = max(1, min(self.cfg.max_parallel_workers, 12))
+        workers = max(1, min(self.cfg.max_parallel_workers, 64))
         total_missing = len(missing_legs)
         logger.info(
             f"Prefetching {total_missing:,} uncached {stage_label} in parallel with {workers} workers..."
@@ -209,6 +209,7 @@ class SearchEngine:
 
         completed_count = 0
         obs_batch: List[Tuple[Any, ...]] = []
+        cache_batch: List[Tuple[str, Any]] = []
         batch_limit = max(50, self.cfg.analytics_batch_size)
         now_iso = datetime.now().isoformat()
 
@@ -218,9 +219,8 @@ class SearchEngine:
                 orig, dest, dt, legs = future.result()
                 cache_key = f"leg:{orig}:{dest}:{dt}"
                 self._mem_cache[cache_key] = legs
-                self._allowed_cache.pop(cache_key, None)
-                serializable = [leg.to_dict() for leg in legs]
-                self.db.set_cached_search(cache_key, serializable, ttl_hours=self.cfg.cache_ttl_hours)
+                self._allowed_cache.pop((orig, dest, dt), None)
+                cache_batch.append((cache_key, [leg.to_dict() for leg in legs]))
 
                 if legs:
                     cheapest = min(legs, key=lambda x: x.price)
@@ -231,17 +231,24 @@ class SearchEngine:
                         orig, dest, dt, cheapest.price, len(legs),
                         best_airline, stops, duration, self.cfg.flight_provider, now_iso,
                     ))
-                    if len(obs_batch) >= batch_limit:
+
+                if len(cache_batch) >= batch_limit:
+                    self.db.set_cached_search_batch(cache_batch, ttl_hours=self.cfg.cache_ttl_hours, commit=False)
+                    cache_batch.clear()
+                    if obs_batch:
                         self.db.record_leg_observations_batch(obs_batch, commit=False)
                         obs_batch.clear()
+                    self.db.commit()
 
                 completed_count += 1
-                if completed_count % 150 == 0 or completed_count == total_missing:
+                if completed_count % 250 == 0 or completed_count == total_missing:
                     pct = (completed_count / total_missing) * 100
                     logger.info(
                         f"Parallel prefetch ({stage_label}): {completed_count:,}/{total_missing:,} ({pct:.1f}%)..."
                     )
 
+        if cache_batch:
+            self.db.set_cached_search_batch(cache_batch, ttl_hours=self.cfg.cache_ttl_hours, commit=False)
         if obs_batch:
             self.db.record_leg_observations_batch(obs_batch, commit=False)
         self.db.commit()
@@ -253,20 +260,20 @@ class SearchEngine:
 
         missing_rts: List[RoundTripSpec] = []
         for spec in unique_rts:
-            cache_key = f"rt:{spec[0]}:{spec[1]}:{spec[2]}:{spec[3]}"
-            if cache_key in self._rt_cache:
+            if spec in self._rt_cache:
                 continue
             if not self.no_cache:
+                cache_key = f"rt:{spec[0]}:{spec[1]}:{spec[2]}:{spec[3]}"
                 cached = self.db.get_cached_search(cache_key)
                 if isinstance(cached, dict) and "price" in cached:
-                    self._rt_cache[cache_key] = float(cached["price"]) if cached["price"] is not None else None
+                    self._rt_cache[spec] = float(cached["price"]) if cached["price"] is not None else None
                     continue
             missing_rts.append(spec)
 
         if not missing_rts:
             return
 
-        workers = max(1, min(self.cfg.max_parallel_workers, 12))
+        workers = max(1, min(self.cfg.max_parallel_workers, 64))
         logger.info(
             f"Prefetching {len(missing_rts):,} uncached round-trip fares in parallel with {workers} workers..."
         )
@@ -280,6 +287,7 @@ class SearchEngine:
                 return orig, dest, out_dt, ret_dt, None
 
         obs_batch: List[Tuple[Any, ...]] = []
+        cache_batch: List[Tuple[str, Any]] = []
         batch_limit = max(50, self.cfg.analytics_batch_size)
         now_iso = datetime.now().isoformat()
 
@@ -287,15 +295,23 @@ class SearchEngine:
             futures = [executor.submit(worker_rt, o, d, out_dt, ret_dt) for o, d, out_dt, ret_dt in missing_rts]
             for future in as_completed(futures):
                 orig, dest, out_dt, ret_dt, fare = future.result()
+                spec = (orig, dest, out_dt, ret_dt)
                 cache_key = f"rt:{orig}:{dest}:{out_dt}:{ret_dt}"
-                self._rt_cache[cache_key] = fare
-                self.db.set_cached_search(cache_key, {"price": fare}, ttl_hours=self.cfg.cache_ttl_hours)
+                self._rt_cache[spec] = fare
+                cache_batch.append((cache_key, {"price": fare}))
                 if fare is not None:
                     obs_batch.append((orig, dest, out_dt, ret_dt, fare, self.cfg.flight_provider, now_iso))
-                    if len(obs_batch) >= batch_limit:
+
+                if len(cache_batch) >= batch_limit:
+                    self.db.set_cached_search_batch(cache_batch, ttl_hours=self.cfg.cache_ttl_hours, commit=False)
+                    cache_batch.clear()
+                    if obs_batch:
                         self.db.record_roundtrip_observations_batch(obs_batch, commit=False)
                         obs_batch.clear()
+                    self.db.commit()
 
+        if cache_batch:
+            self.db.set_cached_search_batch(cache_batch, ttl_hours=self.cfg.cache_ttl_hours, commit=False)
         if obs_batch:
             self.db.record_roundtrip_observations_batch(obs_batch, commit=False)
         self.db.commit()
@@ -335,14 +351,37 @@ class SearchEngine:
         cap = max(1, self.cfg.max_leg_candidates_per_slice)
         trimmed = [cands[:cap] for cands in leg_candidate_lists]
 
-        # Build candidate tuples sorted by one-way price sum (small bounded product: cap^legs <= 81)
+        # O(1) Fast-Path: test the single cheapest leg per slice first without building Cartesian product
+        cheapest_legs = [c[0] for c in trimmed]
+        first_eff_price, first_mode, first_ow_price = self._compute_effective_price(cheapest_legs, rt_outer_price)
+        if first_eff_price <= self.cfg.max_price_eur:
+            fast_itin = Itinerary(
+                pattern=item.pattern,
+                origin=item.origin,
+                return_airport=item.return_airport,
+                stopover_hub=item.stopover_hub,
+                second_stopover_hub=item.second_stopover_hub,
+                vietnam_entry=item.vietnam_entry,
+                vietnam_exit=item.vietnam_exit,
+                outbound_date=item.outbound_date,
+                return_arrival_date=cheapest_legs[-1].arrival_date,
+                vietnam_days=item.vietnam_days,
+                stopover_days=item.stopover_days,
+                second_stopover_days=item.second_stopover_days,
+                total_price=first_eff_price,
+                legs=cheapest_legs,
+                pricing_mode=first_mode,
+                one_way_total_price=first_ow_price,
+                roundtrip_outer_price=rt_outer_price,
+            )
+            if validate_all_filters(fast_itin, cfg=self.cfg, filters=self.filters).passed:
+                return fast_itin, "VALID_DEAL", first_eff_price, first_mode, first_ow_price, None
+
+        # Fallback path: build bounded Cartesian product only when cheapest combo failed a filter or budget
         combos = list(itertools.product(*trimmed))
         combos.sort(key=lambda legs_tuple: sum(l.price for l in legs_tuple))
 
         first_failure_status = "REJECTED_FILTER"
-        first_eff_price = 0.0
-        first_mode = "ONE_WAY_SUM"
-        first_ow_price = 0.0
         near_miss: Optional[Itinerary] = None
         non_price_filters = [f for f in self.filters if f.__name__ != "validate_price_limit"]
 

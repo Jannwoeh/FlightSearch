@@ -9,6 +9,7 @@ import time
 from typing import List, Dict, Any, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from database.models import FlightLeg, FlightSegment, Itinerary
 from providers.base import FlightProvider
@@ -19,10 +20,14 @@ logger = logging.getLogger(__name__)
 class SerpApiFlightsProvider(FlightProvider):
     BASE_URL = "https://serpapi.com/search"
 
-    def __init__(self, api_key: str, max_retries: int = 3, timeout_seconds: int = 25):
+    def __init__(self, api_key: str, max_retries: int = 3, timeout_seconds: int = 25, pool_size: int = 64):
         self.api_key = api_key
         self.max_retries = max_retries
         self.timeout = timeout_seconds
+        self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
 
     def _query_api(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Executes HTTP request to SerpApi with retries and exponential backoff."""
@@ -37,7 +42,7 @@ class SerpApiFlightsProvider(FlightProvider):
 
         for attempt in range(1, self.max_retries + 1):
             try:
-                response = requests.get(self.BASE_URL, params=params, timeout=self.timeout)
+                response = self.session.get(self.BASE_URL, params=params, timeout=self.timeout)
                 if response.status_code == 200:
                     return response.json()
                 elif response.status_code == 429:

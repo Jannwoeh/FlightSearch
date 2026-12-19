@@ -11,6 +11,7 @@ import time
 from typing import List, Dict, Any, Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from database.models import FlightLeg, FlightSegment, Itinerary
 from config import MIDDLE_EAST_AIRLINE_CODES, MIDDLE_EAST_AIRLINE_NAMES
@@ -54,10 +55,13 @@ class DirectGoogleFlightsProvider(FlightProvider):
         "CONSENT": "YES+cb.20230531-04-p0.de+FX+999",
     }
 
-    def __init__(self, timeout_seconds: int = 15, max_retries: int = 2):
+    def __init__(self, timeout_seconds: int = 15, max_retries: int = 2, pool_size: int = 64):
         self.timeout = timeout_seconds
         self.max_retries = max_retries
         self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self.session.headers.update(self.HEADERS)
         self.session.cookies.update(self.COOKIES)
 
