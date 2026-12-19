@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import List, Set
 
+from database.airport_catalog import DACH_ORIGIN_AIRPORTS, find_nearby_stopover_hubs
+
 
 def load_env_file(filepath: str = ".env") -> None:
     """Lightweight .env loader that doesn't strictly depend on python-dotenv."""
@@ -130,7 +132,7 @@ def _parse_airport_list(
     default: List[str],
     apply_exclusions: bool = True,
 ) -> List[str]:
-    """Parse a comma-separated IATA airport list from environment variables."""
+    """Parse a comma-separated IATA airport list from environment variables (supports 'ALL_DACH')."""
     raw = os.getenv(env_key)
     items = raw.split(",") if raw is not None else default
     excluded: Set[str] = set()
@@ -143,6 +145,11 @@ def _parse_airport_list(
     result: List[str] = []
     for item in items:
         code = item.strip().upper()
+        if code == "ALL_DACH":
+            for dach_code in DACH_ORIGIN_AIRPORTS:
+                if dach_code not in excluded and dach_code not in result:
+                    result.append(dach_code)
+            continue
         if code and code not in excluded and code not in result:
             result.append(code)
     return result
@@ -206,12 +213,19 @@ class SearchConfig:
         default_factory=lambda: list(MIDDLE_EAST_AIRLINE_NAMES)
     )
 
-    # Routing options
+    # Routing & Geo-Proximity Stopover options
     require_destination_open_jaw: bool = (
         os.getenv("REQUIRE_DESTINATION_OPEN_JAW", "true").lower() in ("true", "1", "yes")
     )
     # Optional cap on return airports tested per origin (0 = test all effective return airports)
     max_return_airports_per_origin: int = int(os.getenv("MAX_RETURN_AIRPORTS_PER_ORIGIN", "0"))
+    # Automatically pick stopover hubs geographically close to configured destination(s)
+    auto_nearby_stopover_hubs: bool = (
+        os.getenv("AUTO_NEARBY_STOPOVER_HUBS", "false").lower() in ("true", "1", "yes")
+    )
+    stopover_max_distance_km: float = float(os.getenv("STOPOVER_MAX_DISTANCE_KM", "3000.0"))
+    max_stopover_hubs: int = int(os.getenv("MAX_STOPOVER_HUBS", "10"))
+    analytics_batch_size: int = int(os.getenv("ANALYTICS_BATCH_SIZE", "500"))
 
     # Search planner step (days between sampled outbound departures to conserve API quota)
     departure_step_days: int = int(os.getenv("SEARCH_DEPARTURE_STEP_DAYS", "3"))
@@ -247,6 +261,34 @@ class SearchConfig:
     def effective_return_airports(self) -> List[str]:
         """Return configured return airports, defaulting to origin_airports if empty."""
         return self.return_airports if self.return_airports else self.origin_airports
+
+    @property
+    def effective_stopover_hubs(self) -> List[str]:
+        """
+        Resolve active stopover hubs.
+        When auto_nearby_stopover_hubs is enabled (or allowed_stopover_hubs is empty/'AUTO'),
+        dynamically selects stopover hubs geographically near the configured destination(s).
+        """
+        use_auto = self.auto_nearby_stopover_hubs or (
+            not self.allowed_stopover_hubs
+            or [h.upper() for h in self.allowed_stopover_hubs] == ["AUTO"]
+        )
+        if use_auto:
+            nearby = find_nearby_stopover_hubs(
+                destinations=self.destination_airports,
+                max_distance_km=self.stopover_max_distance_km,
+                forbidden=self.forbidden_stopover_airports,
+                limit=self.max_stopover_hubs if self.max_stopover_hubs > 0 else None,
+            )
+            if nearby:
+                return nearby
+        return [
+            h.strip().upper()
+            for h in self.allowed_stopover_hubs
+            if h.strip()
+            and h.strip().upper() != "AUTO"
+            and h.strip().upper() not in self.forbidden_stopover_airports
+        ]
 
     @property
     def destination_pairs(self) -> List[tuple[str, str]]:

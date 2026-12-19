@@ -6,7 +6,8 @@ combination of configured origin, return, destination, and stopover airports.
 
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import List, Tuple
+import hashlib
+from typing import Iterator, List, Tuple
 
 from config import config, SearchConfig
 
@@ -41,6 +42,16 @@ class SearchPlanItem:
             (self.stopover_hub, self.return_airport, self.leg3_date),
         )
 
+    @property
+    def combo_hash(self) -> str:
+        """Deterministic compact hash for persisting route combinations in SQLite."""
+        key = (
+            f"{self.pattern}|{self.origin}|{self.return_airport}|{self.stopover_hub}|"
+            f"{self.vietnam_entry}|{self.vietnam_exit}|{self.outbound_date}|"
+            f"{self.leg2_date}|{self.leg3_date}|{self.vietnam_days}|{self.stopover_days}"
+        )
+        return hashlib.blake2b(key.encode("utf-8"), digest_size=16).hexdigest()
+
 
 class SearchPlanner:
     def __init__(self, cfg: SearchConfig = config):
@@ -61,23 +72,17 @@ class SearchPlanner:
             return candidates[:cap]
         return candidates
 
-    def generate_plan(self) -> List[SearchPlanItem]:
+    def iter_plan(self) -> Iterator[SearchPlanItem]:
         """
-        Generates candidate search parameter sets dynamically from SearchConfig,
-        independent of specific airports or the number of configured airports.
+        Lazily yield candidate search parameter sets from SearchConfig.
+        Memory-efficient streaming generator for large combinatorial airport spaces.
         """
-        plan: List[SearchPlanItem] = []
-
         origins = [a.strip().upper() for a in self.cfg.origin_airports if a.strip()]
         destination_pairs = self.cfg.destination_pairs
-        stopover_hubs = [
-            h.strip().upper()
-            for h in self.cfg.allowed_stopover_hubs
-            if h.strip() and h.strip().upper() not in self.cfg.forbidden_stopover_airports
-        ]
+        stopover_hubs = self.cfg.effective_stopover_hubs
 
         if not origins or not destination_pairs or not stopover_hubs:
-            return plan
+            return
 
         current_date = self.cfg.outbound_start_date
         step = max(1, self.cfg.departure_step_days)
@@ -109,20 +114,18 @@ class SearchPlanner:
                                     for ret_apt in return_candidates:
                                         if ret_apt == stopover_hub:
                                             continue
-                                        plan.append(
-                                            SearchPlanItem(
-                                                pattern="STOPOVER_OUTBOUND",
-                                                origin=origin,
-                                                return_airport=ret_apt,
-                                                stopover_hub=stopover_hub,
-                                                vietnam_entry=dest_entry,
-                                                vietnam_exit=dest_exit,
-                                                outbound_date=leg1_dep.isoformat(),
-                                                leg2_date=leg2_dep.isoformat(),
-                                                leg3_date=leg3_dep.isoformat(),
-                                                vietnam_days=stay_days,
-                                                stopover_days=stopover_days,
-                                            )
+                                        yield SearchPlanItem(
+                                            pattern="STOPOVER_OUTBOUND",
+                                            origin=origin,
+                                            return_airport=ret_apt,
+                                            stopover_hub=stopover_hub,
+                                            vietnam_entry=dest_entry,
+                                            vietnam_exit=dest_exit,
+                                            outbound_date=leg1_dep.isoformat(),
+                                            leg2_date=leg2_dep.isoformat(),
+                                            leg3_date=leg3_dep.isoformat(),
+                                            vietnam_days=stay_days,
+                                            stopover_days=stopover_days,
                                         )
 
                                 # Pattern 2: STOPOVER_INBOUND (Origin -> Dest -> Hub -> Return)
@@ -136,22 +139,22 @@ class SearchPlanner:
                                     for ret_apt in return_candidates:
                                         if ret_apt == stopover_hub:
                                             continue
-                                        plan.append(
-                                            SearchPlanItem(
-                                                pattern="STOPOVER_INBOUND",
-                                                origin=origin,
-                                                return_airport=ret_apt,
-                                                stopover_hub=stopover_hub,
-                                                vietnam_entry=dest_entry,
-                                                vietnam_exit=dest_exit,
-                                                outbound_date=leg1_dep_in.isoformat(),
-                                                leg2_date=leg2_dep_in.isoformat(),
-                                                leg3_date=leg3_dep_in.isoformat(),
-                                                vietnam_days=stay_days,
-                                                stopover_days=stopover_days,
-                                            )
+                                        yield SearchPlanItem(
+                                            pattern="STOPOVER_INBOUND",
+                                            origin=origin,
+                                            return_airport=ret_apt,
+                                            stopover_hub=stopover_hub,
+                                            vietnam_entry=dest_entry,
+                                            vietnam_exit=dest_exit,
+                                            outbound_date=leg1_dep_in.isoformat(),
+                                            leg2_date=leg2_dep_in.isoformat(),
+                                            leg3_date=leg3_dep_in.isoformat(),
+                                            vietnam_days=stay_days,
+                                            stopover_days=stopover_days,
                                         )
 
             current_date += timedelta(days=step)
 
-        return plan
+    def generate_plan(self) -> List[SearchPlanItem]:
+        """Materialize all planned search items as a list (backward-compatible wrapper)."""
+        return list(self.iter_plan())
