@@ -1,35 +1,14 @@
 """
 Airport and Airline name helpers for human-readable display.
+Backed by the unified geo-referenced airport catalog.
 """
 
 from typing import Dict
 
+from database.airport_catalog import AIRPORT_CATALOG
+
 AIRPORT_CITY_NAMES: Dict[str, str] = {
-    # Germany & Surroundings
-    "STR": "Stuttgart",
-    "MUC": "München",
-    "FRA": "Frankfurt am Main",
-    "VIE": "Wien",
-    "SZG": "Salzburg",
-    "FMM": "Memmingen (Allgäu)",
-    # Vietnam
-    "HAN": "Hanoi (Noi Bai)",
-    "SGN": "Ho-Chi-Minh-Stadt / Saigon (Tan Son Nhat)",
-    # Asian Stopover Hubs
-    "KUL": "Kuala Lumpur",
-    "TPE": "Taipeh (Taoyuan)",
-    "HKG": "Hongkong",
-    "PEK": "Peking (Capital)",
-    "PKX": "Peking (Daxing)",
-    "PVG": "Shanghai (Pudong)",
-    "CAN": "Guangzhou (Baiyun)",
-    "SZX": "Shenzhen (Bao'an)",
-    "CTU": "Chengdu",
-    "CKG": "Chongqing",
-    # Transit Hubs
-    "SIN": "Singapur (Changi)",
-    "BKK": "Bangkok (Suvarnabhumi)",
-    "DMK": "Bangkok (Don Mueang)",
+    iata: rec.city for iata, rec in AIRPORT_CATALOG.items()
 }
 
 
