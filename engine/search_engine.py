@@ -193,7 +193,7 @@ class SearchEngine:
             logger.info(f"All required {stage_label} already present in local cache.")
             return
 
-        workers = max(1, min(self.cfg.max_parallel_workers, 64))
+        workers = max(1, min(self.cfg.max_parallel_workers, 128))
         total_missing = len(missing_legs)
         logger.info(
             f"Prefetching {total_missing:,} uncached {stage_label} in parallel with {workers} workers..."
@@ -273,7 +273,7 @@ class SearchEngine:
         if not missing_rts:
             return
 
-        workers = max(1, min(self.cfg.max_parallel_workers, 64))
+        workers = max(1, min(self.cfg.max_parallel_workers, 128))
         logger.info(
             f"Prefetching {len(missing_rts):,} uncached round-trip fares in parallel with {workers} workers..."
         )

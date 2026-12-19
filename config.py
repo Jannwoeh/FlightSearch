@@ -263,11 +263,11 @@ class SearchConfig:
     # Cache TTL in hours
     cache_ttl_hours: int = int(os.getenv("CACHE_TTL_HOURS", "24"))
 
-    # Parallel workers for I/O-bound flight fetching (defaults to 4x CPU cores, capped at 24)
+    # Parallel workers for I/O-bound flight fetching (defaults to 8x CPU cores, capped at 48 by default, max 128)
     max_parallel_workers: int = int(
-        os.getenv("MAX_PARALLEL_WORKERS", str(min(24, max(8, (os.cpu_count() or 4) * 4))))
+        os.getenv("MAX_PARALLEL_WORKERS", str(min(48, max(16, (os.cpu_count() or 4) * 8))))
     )
-    http_pool_size: int = int(os.getenv("HTTP_POOL_SIZE", "64"))
+    http_pool_size: int = int(os.getenv("HTTP_POOL_SIZE", "128"))
 
     # Email notification settings
     always_send_email: bool = os.getenv("ALWAYS_SEND_EMAIL", "true").lower() in ("true", "1", "yes")

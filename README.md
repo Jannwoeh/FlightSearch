@@ -163,8 +163,8 @@ Alle Konfigurationsoptionen sind in [`.env.example`](.env.example) dokumentiert.
 | `MAX_LEG_CANDIDATES_PER_SLICE` | `3` | Top-N erlaubte Flüge pro Leg (Fallback, falls der günstigste Flug an Deadline/Chronologie scheitert) |
 | `RECORD_ALL_COMBINATION_OBSERVATIONS` | `true` | Schreibt append-only Kombinations-Zeitreihen in `combination_price_observations` für Big-Data-Analysen |
 | `SEARCH_DEPARTURE_STEP_DAYS` | `1` | Schrittweite in Tagen (`1` = alle Abflugtage ohne Lücken) |
-| `MAX_PARALLEL_WORKERS` | `min(24, 4×CPU)` | Anzahl paralleler I/O-Worker-Threads beim Prefetching (Cap: 64) |
-| `HTTP_POOL_SIZE` | `64` | HTTP-Connection-Pool-Größe (Keep-Alive / TLS-Reuse) für alle Provider |
+| `MAX_PARALLEL_WORKERS` | `min(48, 8×CPU)` | Anzahl paralleler I/O-Worker-Threads beim Prefetching (Cap: 128, ideal für Gigabit-Uplink) |
+| `HTTP_POOL_SIZE` | `128` | HTTP-Connection-Pool-Größe (Keep-Alive / TLS-Reuse; skaliert automatisch ≥ `MAX_PARALLEL_WORKERS`) |
 | `SQLITE_CACHE_SIZE_MB` | `256` | SQLite-RAM-Cache in MB (`PRAGMA cache_size`) |
 | `SQLITE_MMAP_SIZE_MB` | `1024` | Memory-Mapped-I/O-Größe in MB für schnelle Linux-Lesezugriffe (`PRAGMA mmap_size`) |
 | `ANALYTICS_BATCH_SIZE` | `2000` | Batch-Größe für transaktionale SQLite-`executemany`-Writes (Cache + Analytics) |

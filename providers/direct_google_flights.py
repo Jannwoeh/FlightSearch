@@ -6,6 +6,7 @@ airlines, departure times, flight durations, and layovers from Google's aria-lab
 
 from datetime import datetime, timedelta
 import logging
+import random
 import re
 import time
 from typing import List, Dict, Any, Optional
@@ -210,9 +211,9 @@ class DirectGoogleFlightsProvider(FlightProvider):
                         legs.sort(key=lambda x: x.price)
                         return legs
                 elif response.status_code in (429, 503):
-                    time.sleep(2 * attempt)
+                    time.sleep((2 ** attempt) * random.uniform(0.75, 1.35))
             except requests.RequestException:
-                time.sleep(1.5 * attempt)
+                time.sleep(1.5 * attempt * random.uniform(0.75, 1.25))
 
         return []
 
@@ -233,9 +234,9 @@ class DirectGoogleFlightsProvider(FlightProvider):
                         return min(leg.price for leg in legs)
                     return None
                 elif response.status_code in (429, 503):
-                    time.sleep(2 * attempt)
+                    time.sleep((2 ** attempt) * random.uniform(0.75, 1.35))
             except requests.RequestException:
-                time.sleep(1.5 * attempt)
+                time.sleep(1.5 * attempt * random.uniform(0.75, 1.25))
         return None
 
     def search_roundtrip(

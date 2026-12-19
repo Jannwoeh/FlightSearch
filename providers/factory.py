@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 def get_flight_provider(cfg: SearchConfig = config) -> FlightProvider:
     provider_name = cfg.flight_provider.lower().strip()
 
-    pool_size = max(16, cfg.http_pool_size)
+    pool_size = max(64, cfg.http_pool_size, cfg.max_parallel_workers)
 
     if provider_name in ("direct", "google", "keyless"):
         logger.info("Using DirectGoogleFlightsProvider (Keyless / No API Key required).")
