@@ -6,8 +6,9 @@ from datetime import datetime, timedelta
 import json
 import logging
 import sqlite3
-from typing import List, Optional, Tuple, Dict, Any
+from typing import List, Optional, Sequence, Tuple, Dict, Any
 
+from database.airport_catalog import AIRPORT_RECORDS, haversine_km
 from database.models import Itinerary
 
 logger = logging.getLogger(__name__)
@@ -35,9 +36,11 @@ class Database:
         """Create tables and indices if they do not exist."""
         cursor = self._conn.cursor()
 
-        # Performance tuning for SQLite
+        # Performance tuning for SQLite (analytical / batch workload)
         cursor.execute("PRAGMA journal_mode = WAL")
         cursor.execute("PRAGMA synchronous = NORMAL")
+        cursor.execute("PRAGMA temp_store = MEMORY")
+        cursor.execute("PRAGMA cache_size = -16000")
 
         # Deals table
         cursor.execute("""
@@ -97,10 +100,83 @@ class Database:
             )
         """)
 
+        # Dimension table: geo-referenced airports (DACH origins + global hubs/destinations)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS airports (
+                iata TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                city TEXT NOT NULL,
+                country TEXT NOT NULL,
+                region TEXT NOT NULL,
+                lat REAL NOT NULL,
+                lon REAL NOT NULL,
+                is_origin_candidate INTEGER NOT NULL DEFAULT 0,
+                is_stopover_hub INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        # Combination index table: tracks planned & evaluated multi-city combinations
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS route_combinations (
+                combo_hash TEXT PRIMARY KEY,
+                pattern TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                return_airport TEXT NOT NULL,
+                stopover_hub TEXT NOT NULL,
+                dest_entry TEXT NOT NULL,
+                dest_exit TEXT NOT NULL,
+                outbound_date TEXT NOT NULL,
+                leg2_date TEXT NOT NULL,
+                leg3_date TEXT NOT NULL,
+                stay_days INTEGER NOT NULL,
+                stopover_days INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                outer_min_price REAL,
+                total_price REAL,
+                last_evaluated_at TEXT NOT NULL
+            )
+        """)
+
+        # Append-only analytical fact table: leg-level price time series for Big-Data analytics
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS leg_price_observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                origin TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                travel_date TEXT NOT NULL,
+                min_price REAL NOT NULL,
+                offer_count INTEGER NOT NULL,
+                best_airline TEXT,
+                stops INTEGER,
+                duration_minutes INTEGER,
+                provider TEXT NOT NULL,
+                observed_at TEXT NOT NULL
+            )
+        """)
+
         # Indices
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_deals_price ON deals(total_price)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_deals_outbound ON deals(outbound_date)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_cache_expires ON search_cache(expires_at)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_airports_origin ON airports(is_origin_candidate, country)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_airports_hub_geo ON airports(is_stopover_hub, lat, lon)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_combos_route ON route_combinations(origin, dest_entry, stopover_hub)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_combos_status_price ON route_combinations(status, total_price)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_leg_obs_route_date ON leg_price_observations(origin, destination, travel_date, observed_at)")
+
+        # Seed / sync geo-referenced airport catalog in batch
+        cursor.executemany("""
+            INSERT OR IGNORE INTO airports (
+                iata, name, city, country, region, lat, lon,
+                is_origin_candidate, is_stopover_hub
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+            (
+                rec.iata, rec.name, rec.city, rec.country, rec.region,
+                rec.lat, rec.lon, int(rec.is_origin_candidate), int(rec.is_stopover_hub),
+            )
+            for rec in AIRPORT_RECORDS
+        ])
 
         self._conn.commit()
 
@@ -284,3 +360,140 @@ class Database:
             WHERE id = ?
         """, (now_iso, status, deals_found, deals_notified, notes, run_id))
         self._conn.commit()
+
+    # --------------------------------------------------------------------------
+    # Airport Dimension, Combination Index & Analytical Time-Series Storage
+    # --------------------------------------------------------------------------
+
+    def get_origin_airports(self) -> List[str]:
+        """Return all registered DACH origin candidate IATA codes from SQLite."""
+        cursor = self._conn.cursor()
+        cursor.execute("""
+            SELECT iata FROM airports
+            WHERE is_origin_candidate = 1
+            ORDER BY iata ASC
+        """)
+        return [row["iata"] for row in cursor.fetchall()]
+
+    def find_nearby_stopover_hubs(
+        self,
+        destinations: Sequence[str],
+        max_distance_km: float = 3000.0,
+        min_distance_km: float = 300.0,
+        forbidden: Optional[Sequence[str]] = None,
+        limit: Optional[int] = None,
+    ) -> List[str]:
+        """
+        Query the SQLite airports table to find stopover hubs geographically close
+        to any configured destination airport (min_distance_km <= Haversine <= max_distance_km).
+        """
+        dest_codes = sorted({d.strip().upper() for d in destinations if d and d.strip()})
+        if not dest_codes:
+            return []
+
+        cursor = self._conn.cursor()
+        placeholders = ",".join("?" for _ in dest_codes)
+        cursor.execute(
+            f"SELECT iata, lat, lon FROM airports WHERE iata IN ({placeholders})",
+            dest_codes,
+        )
+        dest_rows = cursor.fetchall()
+        if not dest_rows:
+            return []
+
+        blocked = {f.strip().upper() for f in (forbidden or ())} | set(dest_codes)
+        cursor.execute("SELECT iata, lat, lon FROM airports WHERE is_stopover_hub = 1")
+        scored: List[Tuple[float, str]] = []
+        for hub in cursor.fetchall():
+            if hub["iata"] in blocked:
+                continue
+            min_dist = min(
+                haversine_km(hub["lat"], hub["lon"], d["lat"], d["lon"])
+                for d in dest_rows
+            )
+            if min_distance_km <= min_dist <= max_distance_km:
+                scored.append((min_dist, hub["iata"]))
+
+        scored.sort(key=lambda item: (item[0], item[1]))
+        hubs = [iata for _, iata in scored]
+        if limit is not None and limit > 0:
+            return hubs[:limit]
+        return hubs
+
+    def upsert_route_combinations_batch(
+        self,
+        rows: Sequence[Tuple[Any, ...]],
+        commit: bool = True,
+    ) -> int:
+        """
+        Batch-upsert evaluated route combinations into SQLite using executemany.
+        Each tuple must match:
+        (combo_hash, pattern, origin, return_airport, stopover_hub, dest_entry,
+         dest_exit, outbound_date, leg2_date, leg3_date, stay_days, stopover_days,
+         status, outer_min_price, total_price, last_evaluated_at)
+        """
+        if not rows:
+            return 0
+        cursor = self._conn.cursor()
+        cursor.executemany("""
+            INSERT INTO route_combinations (
+                combo_hash, pattern, origin, return_airport, stopover_hub,
+                dest_entry, dest_exit, outbound_date, leg2_date, leg3_date,
+                stay_days, stopover_days, status, outer_min_price, total_price,
+                last_evaluated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(combo_hash) DO UPDATE SET
+                status = excluded.status,
+                outer_min_price = excluded.outer_min_price,
+                total_price = excluded.total_price,
+                last_evaluated_at = excluded.last_evaluated_at
+        """, rows)
+        if commit:
+            self._conn.commit()
+        return len(rows)
+
+    def record_leg_observations_batch(
+        self,
+        rows: Sequence[Tuple[Any, ...]],
+        commit: bool = True,
+    ) -> int:
+        """
+        Batch-insert append-only leg price observations for Big-Data analytics.
+        Each tuple must match:
+        (origin, destination, travel_date, min_price, offer_count,
+         best_airline, stops, duration_minutes, provider, observed_at)
+        """
+        if not rows:
+            return 0
+        cursor = self._conn.cursor()
+        cursor.executemany("""
+            INSERT INTO leg_price_observations (
+                origin, destination, travel_date, min_price, offer_count,
+                best_airline, stops, duration_minutes, provider, observed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, rows)
+        if commit:
+            self._conn.commit()
+        return len(rows)
+
+    def get_analytics_summary(self) -> Dict[str, Any]:
+        """Return compact analytical aggregates across airports, combinations, and leg observations."""
+        cursor = self._conn.cursor()
+        cursor.execute("SELECT COUNT(*) AS cnt FROM airports")
+        airports_total = cursor.fetchone()["cnt"]
+
+        cursor.execute("SELECT COUNT(*) AS cnt FROM airports WHERE is_origin_candidate = 1")
+        origin_candidates = cursor.fetchone()["cnt"]
+
+        cursor.execute("SELECT status, COUNT(*) AS cnt FROM route_combinations GROUP BY status")
+        combos_by_status = {row["status"]: row["cnt"] for row in cursor.fetchall()}
+
+        cursor.execute("SELECT COUNT(*) AS cnt FROM leg_price_observations")
+        leg_observations = cursor.fetchone()["cnt"]
+
+        return {
+            "airports_total": airports_total,
+            "origin_candidates": origin_candidates,
+            "route_combinations_by_status": combos_by_status,
+            "leg_price_observations": leg_observations,
+        }

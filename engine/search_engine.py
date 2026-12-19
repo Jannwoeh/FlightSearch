@@ -7,8 +7,9 @@ Scales efficiently regardless of the number or choice of configured airports by:
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 import logging
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from config import config, SearchConfig
 from database.db import Database
@@ -158,6 +159,10 @@ class SearchEngine:
                 return orig, dest, dt, []
 
         completed_count = 0
+        obs_batch: List[Tuple[Any, ...]] = []
+        batch_limit = max(50, self.cfg.analytics_batch_size)
+        now_iso = datetime.now().isoformat()
+
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [executor.submit(worker_fetch, o, d, dt) for o, d, dt in missing_legs]
             for future in as_completed(futures):
@@ -166,12 +171,30 @@ class SearchEngine:
                 self._mem_cache[cache_key] = legs
                 serializable = [leg.to_dict() for leg in legs]
                 self.db.set_cached_search(cache_key, serializable, ttl_hours=self.cfg.cache_ttl_hours)
+
+                if legs:
+                    cheapest = min(legs, key=lambda x: x.price)
+                    best_airline = cheapest.segments[0].airline_code if cheapest.segments else ""
+                    stops = len(cheapest.layover_airports)
+                    duration = sum(s.duration_minutes for s in cheapest.segments)
+                    obs_batch.append((
+                        orig, dest, dt, cheapest.price, len(legs),
+                        best_airline, stops, duration, self.cfg.flight_provider, now_iso,
+                    ))
+                    if len(obs_batch) >= batch_limit:
+                        self.db.record_leg_observations_batch(obs_batch, commit=False)
+                        obs_batch.clear()
+
                 completed_count += 1
                 if completed_count % 150 == 0 or completed_count == total_missing:
                     pct = (completed_count / total_missing) * 100
                     logger.info(
                         f"Parallel prefetch ({stage_label}): {completed_count:,}/{total_missing:,} ({pct:.1f}%)..."
                     )
+
+        if obs_batch:
+            self.db.record_leg_observations_batch(obs_batch, commit=False)
+        self.db.commit()
 
     def execute_search(self, max_deals: int = 50) -> Tuple[List[Itinerary], List[Itinerary]]:
         """
@@ -182,40 +205,71 @@ class SearchEngine:
         run_id = self.db.start_run()
         logger.info(f"Starting flight search run #{run_id} using provider '{self.cfg.flight_provider}'...")
 
-        plan = self.planner.generate_plan()
-        logger.info(f"Generated {len(plan):,} candidate trip combinations to evaluate.")
-
-        # Stage 1: Collect and prefetch only unique outer legs (Leg 1 & Leg 3)
+        # Stage 1: Stream plan lazily to collect only unique outer legs (O(unique_legs) memory)
         outer_legs: Set[LegSpec] = set()
-        for item in plan:
+        total_plan_count = 0
+        for item in self.planner.iter_plan():
+            total_plan_count += 1
             l1_spec, _, l3_spec = item.leg_specs()
             outer_legs.add(l1_spec)
             outer_legs.add(l3_spec)
 
+        logger.info(
+            f"Streaming {total_plan_count:,} candidate trip combinations "
+            f"({len(outer_legs):,} unique outer legs)."
+        )
+
         self._prefetch_legs_parallel(list(outer_legs), stage_label="outer legs (Leg 1 & 3)")
 
-        # Stage 2: Early price pruning before querying any Leg 2 routes
+        # Stage 2: Streaming early price pruning before querying any Leg 2 routes
         surviving_candidates: List[Tuple[SearchPlanItem, FlightLeg, LegSpec, FlightLeg]] = []
         needed_leg2_specs: Set[LegSpec] = set()
+        combo_batch: List[Tuple[Any, ...]] = []
+        batch_limit = max(50, self.cfg.analytics_batch_size)
+        now_iso = datetime.now().isoformat()
 
-        for item in plan:
+        def _flush_combos() -> None:
+            if combo_batch:
+                self.db.upsert_route_combinations_batch(combo_batch, commit=False)
+                combo_batch.clear()
+
+        for item in self.planner.iter_plan():
             l1_spec, l2_spec, l3_spec = item.leg_specs()
             best_l1 = self._cheapest_allowed_leg(l1_spec)
-            if not best_l1:
-                continue
-            best_l3 = self._cheapest_allowed_leg(l3_spec)
-            if not best_l3:
+            best_l3 = self._cheapest_allowed_leg(l3_spec) if best_l1 else None
+
+            if not best_l1 or not best_l3:
+                combo_batch.append((
+                    item.combo_hash, item.pattern, item.origin, item.return_airport,
+                    item.stopover_hub, item.vietnam_entry, item.vietnam_exit,
+                    item.outbound_date, item.leg2_date, item.leg3_date,
+                    item.vietnam_days, item.stopover_days, "NO_OUTER_FLIGHTS", None, None, now_iso,
+                ))
+                if len(combo_batch) >= batch_limit:
+                    _flush_combos()
                 continue
 
+            outer_sum = round(best_l1.price + best_l3.price, 2)
             # Prune if outer legs alone already exceed the total budget
-            if (best_l1.price + best_l3.price) > self.cfg.max_price_eur:
+            if outer_sum > self.cfg.max_price_eur:
+                combo_batch.append((
+                    item.combo_hash, item.pattern, item.origin, item.return_airport,
+                    item.stopover_hub, item.vietnam_entry, item.vietnam_exit,
+                    item.outbound_date, item.leg2_date, item.leg3_date,
+                    item.vietnam_days, item.stopover_days, "PRUNED_OUTER", outer_sum, None, now_iso,
+                ))
+                if len(combo_batch) >= batch_limit:
+                    _flush_combos()
                 continue
 
             surviving_candidates.append((item, best_l1, l2_spec, best_l3))
             needed_leg2_specs.add(l2_spec)
 
+        _flush_combos()
+        self.db.commit()
+
         logger.info(
-            f"Pruned {len(plan) - len(surviving_candidates):,}/{len(plan):,} combinations before Leg 2; "
+            f"Pruned {total_plan_count - len(surviving_candidates):,}/{total_plan_count:,} combinations before Leg 2; "
             f"{len(needed_leg2_specs):,} unique Leg 2 routes remaining."
         )
 
@@ -223,18 +277,35 @@ class SearchEngine:
         if needed_leg2_specs:
             self._prefetch_legs_parallel(list(needed_leg2_specs), stage_label="connector legs (Leg 2)")
 
-        # Stage 4: Assemble, validate, deduplicate, and persist itineraries
+        # Stage 4: Assemble, validate, deduplicate, and persist itineraries + combination analytics
         valid_deals: List[Itinerary] = []
         deals_to_notify: List[Itinerary] = []
         seen_signatures: Set[str] = set()
 
         for item, best_l1, l2_spec, best_l3 in surviving_candidates:
+            outer_sum = round(best_l1.price + best_l3.price, 2)
             best_l2 = self._cheapest_allowed_leg(l2_spec)
             if not best_l2:
+                combo_batch.append((
+                    item.combo_hash, item.pattern, item.origin, item.return_airport,
+                    item.stopover_hub, item.vietnam_entry, item.vietnam_exit,
+                    item.outbound_date, item.leg2_date, item.leg3_date,
+                    item.vietnam_days, item.stopover_days, "NO_LEG2_FLIGHTS", outer_sum, None, now_iso,
+                ))
+                if len(combo_batch) >= batch_limit:
+                    _flush_combos()
                 continue
 
             total_cost = round(best_l1.price + best_l2.price + best_l3.price, 2)
             if total_cost > self.cfg.max_price_eur:
+                combo_batch.append((
+                    item.combo_hash, item.pattern, item.origin, item.return_airport,
+                    item.stopover_hub, item.vietnam_entry, item.vietnam_exit,
+                    item.outbound_date, item.leg2_date, item.leg3_date,
+                    item.vietnam_days, item.stopover_days, "OVER_BUDGET", outer_sum, total_cost, now_iso,
+                ))
+                if len(combo_batch) >= batch_limit:
+                    _flush_combos()
                 continue
 
             itinerary = Itinerary(
@@ -254,7 +325,24 @@ class SearchEngine:
 
             filter_check = validate_all_filters(itinerary, cfg=self.cfg, filters=self.filters)
             if not filter_check.passed:
+                combo_batch.append((
+                    item.combo_hash, item.pattern, item.origin, item.return_airport,
+                    item.stopover_hub, item.vietnam_entry, item.vietnam_exit,
+                    item.outbound_date, item.leg2_date, item.leg3_date,
+                    item.vietnam_days, item.stopover_days, "REJECTED_FILTER", outer_sum, total_cost, now_iso,
+                ))
+                if len(combo_batch) >= batch_limit:
+                    _flush_combos()
                 continue
+
+            combo_batch.append((
+                item.combo_hash, item.pattern, item.origin, item.return_airport,
+                item.stopover_hub, item.vietnam_entry, item.vietnam_exit,
+                item.outbound_date, item.leg2_date, item.leg3_date,
+                item.vietnam_days, item.stopover_days, "VALID_DEAL", outer_sum, total_cost, now_iso,
+            ))
+            if len(combo_batch) >= batch_limit:
+                _flush_combos()
 
             sig = itinerary.signature
             if sig in seen_signatures:
@@ -269,6 +357,7 @@ class SearchEngine:
             if is_new or is_price_drop:
                 deals_to_notify.append(itinerary)
 
+        _flush_combos()
         self.db.commit()
 
         valid_deals.sort(key=lambda x: x.total_price)

@@ -13,6 +13,7 @@ import sys
 from typing import Optional
 
 from config import config, SearchConfig
+from database.airport_catalog import DACH_ORIGIN_AIRPORTS
 from database.db import Database
 from database.models import Itinerary, FlightLeg, FlightSegment
 from database.airport_names import get_airport_name
@@ -145,13 +146,24 @@ def main() -> int:
         "--origins",
         type=str,
         default=None,
-        help="Comma-separated list of origin/return airports to use (e.g. --origins FRA,MUC,STR,SZG)",
+        help="Comma-separated origin airports or 'ALL_DACH' (all DE + BSL,SZG,VIE,ZRH)",
     )
     parser.add_argument(
         "--destinations",
         type=str,
         default=None,
         help="Comma-separated list of destination airports to use (e.g. --destinations HAN,SGN or --destinations NRT,KIX,FUK)",
+    )
+    parser.add_argument(
+        "--auto-stopovers",
+        action="store_true",
+        help="Automatically select stopover hubs geographically close to configured destination(s)",
+    )
+    parser.add_argument(
+        "--stopover-radius-km",
+        type=float,
+        default=None,
+        help="Maximum distance in km from destination(s) when using --auto-stopovers (default: 3000)",
     )
     parser.add_argument(
         "--exclude-airports",
@@ -178,9 +190,22 @@ def main() -> int:
     if args.step_days:
         cfg.departure_step_days = args.step_days
     if args.origins:
-        cfg.origin_airports = [a.strip().upper() for a in args.origins.split(",") if a.strip()]
+        parsed_origins = []
+        for token in args.origins.split(","):
+            code = token.strip().upper()
+            if code == "ALL_DACH":
+                for dach in DACH_ORIGIN_AIRPORTS:
+                    if dach not in parsed_origins:
+                        parsed_origins.append(dach)
+            elif code and code not in parsed_origins:
+                parsed_origins.append(code)
+        cfg.origin_airports = parsed_origins
     if args.destinations:
         cfg.destination_airports = [a.strip().upper() for a in args.destinations.split(",") if a.strip()]
+    if args.auto_stopovers:
+        cfg.auto_nearby_stopover_hubs = True
+    if args.stopover_radius_km is not None:
+        cfg.stopover_max_distance_km = args.stopover_radius_km
     if args.exclude_airports:
         excluded = {a.strip().upper() for a in args.exclude_airports.split(",") if a.strip()}
         cfg.origin_airports = [a for a in cfg.origin_airports if a not in excluded]
@@ -208,7 +233,7 @@ def main() -> int:
         logger.info(f"Excluded airports: {args.exclude_airports.upper()}")
     logger.info(
         f"Destinations: {', '.join(cfg.destination_airports)} | "
-        f"Stopovers: {', '.join(cfg.allowed_stopover_hubs)}"
+        f"Stopovers: {', '.join(cfg.effective_stopover_hubs)}"
     )
     logger.info(f"Budget: Top Deals <= {cfg.top_deal_price_eur:.0f} EUR, Max <= {cfg.max_price_eur:.0f} EUR")
     logger.info(f"Provider: {cfg.flight_provider} | Stride: {cfg.departure_step_days} days | Workers: {cfg.max_parallel_workers}")

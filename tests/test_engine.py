@@ -200,6 +200,39 @@ class TestEngineAndPlanner(unittest.TestCase):
         leg2_queries = [q for q in provider.queried if {q[0], q[1]} == {"TPE", "NRT"}]
         self.assertEqual(leg2_queries, [])
 
+    def test_auto_nearby_stopover_hubs_and_analytics_persistence(self):
+        cfg = SearchConfig(
+            flight_provider="mock",
+            origin_airports=["BER", "BSL", "ZRH"],
+            destination_airports=["NRT", "KIX"],
+            allowed_stopover_hubs=[],
+            auto_nearby_stopover_hubs=True,
+            stopover_max_distance_km=2500.0,
+            max_stopover_hubs=3,
+            departure_step_days=20,
+            min_vietnam_days=12,
+            max_vietnam_days=12,
+            min_stopover_days=3,
+            max_stopover_days=3,
+            max_price_eur=900.0,
+            sqlite_db_path=self.temp_file.name,
+        )
+        # Auto-discovered stopovers should be geographically near Japan (e.g. ICN, PVG, TPE)
+        hubs = cfg.effective_stopover_hubs
+        self.assertGreater(len(hubs), 0)
+        self.assertLessEqual(len(hubs), 3)
+        self.assertNotIn("NRT", hubs)
+        self.assertNotIn("KIX", hubs)
+
+        engine = SearchEngine(cfg=cfg, db=self.db, provider=MockFlightProvider(), no_cache=True)
+        deals, _ = engine.execute_search(max_deals=10)
+        self.assertGreater(len(deals), 0)
+
+        # Verify analytical tables were populated in batch
+        summary = self.db.get_analytics_summary()
+        self.assertGreater(summary["leg_price_observations"], 0)
+        self.assertGreater(sum(summary["route_combinations_by_status"].values()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

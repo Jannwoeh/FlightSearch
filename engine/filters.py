@@ -130,11 +130,11 @@ def validate_stopover_rules(itinerary: Itinerary, cfg: Optional[SearchConfig] = 
             f"Stopover hub '{hub}' is strictly forbidden for multi-day stopovers (only transit <24h permitted)",
         )
 
-    allowed_hubs = {h.upper() for h in active_cfg.allowed_stopover_hubs}
+    allowed_hubs = {h.upper() for h in active_cfg.effective_stopover_hubs}
     if hub not in allowed_hubs:
         return FilterResult(
             False,
-            f"Stopover hub '{hub}' is not in allowed stopover hubs: {active_cfg.allowed_stopover_hubs}",
+            f"Stopover hub '{hub}' is not in allowed stopover hubs: {active_cfg.effective_stopover_hubs}",
         )
 
     if not (active_cfg.min_stopover_days <= itinerary.stopover_days <= active_cfg.max_stopover_days):
