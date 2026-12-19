@@ -118,11 +118,21 @@ def validate_middle_east_exclusion(
 def validate_stopover_rules(itinerary: Itinerary, cfg: Optional[SearchConfig] = None) -> FilterResult:
     """
     Verifies stopover rules dynamically from SearchConfig:
-    - Stopover hub must NOT be in cfg.forbidden_stopover_airports.
-    - Stopover hub must be in cfg.allowed_stopover_hubs.
-    - Stopover duration must be within [min_stopover_days, max_stopover_days].
+    - NO_STOPOVER allows empty stopover_hub and stopover_days == 0.
+    - Stopover hubs must NOT be in cfg.forbidden_stopover_airports.
+    - Stopover hubs must be in cfg.effective_stopover_hubs.
+    - Stopover durations must be within [min_stopover_days, max_stopover_days].
     """
     active_cfg = cfg or config
+
+    if itinerary.pattern == "NO_STOPOVER":
+        if itinerary.stopover_hub or itinerary.stopover_days != 0:
+            return FilterResult(
+                False,
+                "NO_STOPOVER itinerary must not declare a multi-day stopover hub or duration",
+            )
+        return FilterResult(True)
+
     hub = itinerary.stopover_hub.upper()
     if hub in active_cfg.forbidden_stopover_airports:
         return FilterResult(
@@ -141,6 +151,28 @@ def validate_stopover_rules(itinerary: Itinerary, cfg: Optional[SearchConfig] = 
         return FilterResult(
             False,
             f"Stopover duration {itinerary.stopover_days} days outside required "
+            f"{active_cfg.min_stopover_days}-{active_cfg.max_stopover_days} days",
+        )
+
+    second_hub = (itinerary.second_stopover_hub or "").upper()
+    if second_hub:
+        if second_hub in active_cfg.forbidden_stopover_airports:
+            return FilterResult(
+                False,
+                f"Second stopover hub '{second_hub}' is strictly forbidden for multi-day stopovers",
+            )
+        if second_hub not in allowed_hubs:
+            return FilterResult(
+                False,
+                f"Second stopover hub '{second_hub}' is not in allowed stopover hubs: {active_cfg.effective_stopover_hubs}",
+            )
+
+    if itinerary.second_stopover_days > 0 and not (
+        active_cfg.min_stopover_days <= itinerary.second_stopover_days <= active_cfg.max_stopover_days
+    ):
+        return FilterResult(
+            False,
+            f"Second stopover duration {itinerary.second_stopover_days} days outside required "
             f"{active_cfg.min_stopover_days}-{active_cfg.max_stopover_days} days",
         )
 
@@ -229,11 +261,49 @@ def validate_price_limit(itinerary: Itinerary, cfg: Optional[SearchConfig] = Non
     return FilterResult(True)
 
 
+def validate_leg_chronology(itinerary: Itinerary, cfg: Optional[SearchConfig] = None) -> FilterResult:
+    """
+    Verifies chronological consistency across all legs of an itinerary:
+    each leg must arrive on or before the next leg departs (and not overlap in time on same-day transfers).
+    """
+    legs = itinerary.legs
+    if len(legs) < 2:
+        return FilterResult(True)
+
+    for idx in range(len(legs) - 1):
+        prev_leg = legs[idx]
+        next_leg = legs[idx + 1]
+        try:
+            prev_arr = date.fromisoformat(prev_leg.arrival_date)
+            next_dep = date.fromisoformat(next_leg.departure_date)
+        except ValueError as e:
+            return FilterResult(False, f"Invalid leg date format between leg {idx + 1} and {idx + 2}: {e}")
+
+        if prev_arr > next_dep:
+            return FilterResult(
+                False,
+                f"Leg {idx + 1} arrives on {prev_arr} after Leg {idx + 2} departs on {next_dep}",
+            )
+        if (
+            prev_arr == next_dep
+            and "T" in prev_leg.arrival_time
+            and "T" in next_leg.departure_time
+            and prev_leg.arrival_time > next_leg.departure_time
+        ):
+            return FilterResult(
+                False,
+                f"Leg {idx + 1} arrives at {prev_leg.arrival_time} after Leg {idx + 2} departs at {next_leg.departure_time}",
+            )
+
+    return FilterResult(True)
+
+
 DEFAULT_FILTER_PIPELINE: Sequence[FilterFn] = (
     validate_middle_east_exclusion,
     validate_stopover_rules,
     validate_destination_routing,
     validate_dates_and_airports,
+    validate_leg_chronology,
     validate_price_limit,
 )
 
