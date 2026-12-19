@@ -131,6 +131,50 @@ class TestDatabase(unittest.TestCase):
         self.assertEqual(summary["route_combinations_by_status"]["PRUNED_OUTER"], 1)
         self.assertEqual(summary["leg_price_observations"], 2)
 
+    def test_streaming_analytics_export_and_views(self):
+        self.db.upsert_route_combinations_batch([
+            (
+                "h_rt", "HUB_ROUNDTRIP", "MUC", "MUC", "KUL", "HAN", "SGN",
+                "2027-08-01", "2027-08-05", "2027-08-17", 12, 3, "VALID_DEAL", 410.0, 560.0,
+                "2027-01-01T10:00:00", 4, "KUL", 0, "2027-08-18", "ROUNDTRIP_HUB_COMBO",
+                650.0, 410.0, None, 1,
+            ),
+        ])
+        self.db.record_roundtrip_observations_batch([
+            ("MUC", "KUL", "2027-08-01", "2027-08-18", 410.0, "mock", "2027-01-01T10:00:00"),
+        ])
+        self.db.record_combination_observations_batch([
+            (
+                1, "h_rt", "HUB_ROUNDTRIP", 4, "MUC", "MUC", "KUL", "KUL", "HAN", "SGN",
+                "2027-08-01", "2027-08-19", 12, 3, 0, "VALID_DEAL", "ROUNDTRIP_HUB_COMBO",
+                650.0, 410.0, None, 560.0, "mock", "2027-01-01T10:00:00",
+            ),
+        ])
+
+        # Verify analytical SQL views
+        cursor = self.db._conn.cursor()
+        cursor.execute("SELECT * FROM v_pattern_price_comparison WHERE pattern = 'HUB_ROUNDTRIP'")
+        row = cursor.fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["avg_savings_vs_one_way"], 90.0)
+
+        cursor.execute("SELECT * FROM v_stopover_hub_analytics WHERE stopover_hub = 'KUL'")
+        hub_row = cursor.fetchone()
+        self.assertIsNotNone(hub_row)
+        self.assertEqual(hub_row["hub_country"], "MY")
+
+        # Verify streaming exports (JSONL & CSV)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            counts_jsonl = self.db.export_analytics(tmpdir, fmt="jsonl", chunk_size=10)
+            self.assertEqual(counts_jsonl["route_combinations"], 1)
+            self.assertEqual(counts_jsonl["roundtrip_price_observations"], 1)
+            self.assertEqual(counts_jsonl["combination_price_observations"], 1)
+            self.assertTrue(os.path.exists(os.path.join(tmpdir, "combination_price_observations.jsonl")))
+
+            counts_csv = self.db.export_analytics(tmpdir, fmt="csv", chunk_size=10)
+            self.assertEqual(counts_csv["route_combinations"], 1)
+            self.assertTrue(os.path.exists(os.path.join(tmpdir, "route_combinations.csv")))
+
 
 if __name__ == "__main__":
     unittest.main()

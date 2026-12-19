@@ -286,6 +286,30 @@ class TestFilters(unittest.TestCase):
         itin_muc = create_sample_itinerary(origin="MUC", return_airport="STR")
         self.assertTrue(validate_dates_and_airports(itin_muc, cfg=cfg_no_vie).passed)
 
+    def test_no_stopover_and_double_stopover_rules(self):
+        itin_no_stop = create_sample_itinerary(stopover_hub="", stopover_days=0)
+        itin_no_stop.pattern = "NO_STOPOVER"
+        self.assertTrue(validate_stopover_rules(itin_no_stop).passed)
+
+        itin_dbl_bkk = create_sample_itinerary(stopover_hub="KUL", stopover_days=3)
+        itin_dbl_bkk.pattern = "DOUBLE_STOPOVER"
+        itin_dbl_bkk.second_stopover_hub = "BKK"
+        itin_dbl_bkk.second_stopover_days = 3
+        self.assertFalse(validate_stopover_rules(itin_dbl_bkk).passed)
+
+    def test_leg_chronology_validation(self):
+        from engine.filters import validate_leg_chronology
+
+        itin_ok = create_sample_itinerary()
+        self.assertTrue(validate_leg_chronology(itin_ok).passed)
+
+        itin_bad = create_sample_itinerary()
+        # Make leg 1 arrive after leg 2 departs
+        itin_bad.legs[0].arrival_date = "2027-08-12"
+        itin_bad.legs[0].arrival_time = "2027-08-12T10:00:00"
+        res = validate_leg_chronology(itin_bad)
+        self.assertFalse(res.passed)
+
 
 if __name__ == "__main__":
     unittest.main()
