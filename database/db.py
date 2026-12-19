@@ -798,3 +798,214 @@ class Database:
             "roundtrip_price_observations": roundtrip_observations,
             "combination_observations": combination_observations,
         }
+
+    # --------------------------------------------------------------------------
+    # Dashboard & REST API Read Queries
+    # --------------------------------------------------------------------------
+
+    EXPORTABLE_TABLES = (
+        "airports",
+        "leg_price_observations",
+        "roundtrip_price_observations",
+        "route_combinations",
+        "combination_price_observations",
+        "deals",
+    )
+
+    def query_deals_filtered(
+        self,
+        max_price: Optional[float] = None,
+        origin: Optional[str] = None,
+        return_airport: Optional[str] = None,
+        stopover_hub: Optional[str] = None,
+        pattern: Optional[str] = None,
+        pricing_mode: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Query persisted deals with optional filters, returning enriched dicts including parsed legs & deep links."""
+        clauses: List[str] = []
+        params: List[Any] = []
+
+        if max_price is not None:
+            clauses.append("total_price <= ?")
+            params.append(float(max_price))
+        if origin:
+            clauses.append("origin = ?")
+            params.append(origin.strip().upper())
+        if return_airport:
+            clauses.append("return_airport = ?")
+            params.append(return_airport.strip().upper())
+        if stopover_hub is not None and stopover_hub != "":
+            if stopover_hub.strip().upper() == "NONE":
+                clauses.append("stopover_hub = ''")
+            else:
+                clauses.append("stopover_hub = ?")
+                params.append(stopover_hub.strip().upper())
+        if pattern:
+            clauses.append("pattern = ?")
+            params.append(pattern.strip().upper())
+
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        # Fetch extra rows if pricing_mode filter is requested (stored inside raw_json)
+        fetch_limit = max(1, min(limit, 500))
+        sql_limit = fetch_limit * 4 if pricing_mode else fetch_limit
+        sql_offset = 0 if pricing_mode else max(0, offset)
+
+        cursor = self._conn.cursor()
+        cursor.execute(
+            f"SELECT * FROM deals {where_sql} ORDER BY total_price ASC LIMIT ? OFFSET ?",
+            (*params, sql_limit, sql_offset),
+        )
+        rows = cursor.fetchall()
+
+        results: List[Dict[str, Any]] = []
+        target_mode = pricing_mode.strip().upper() if pricing_mode else None
+
+        for row in rows:
+            item = dict(row)
+            raw_parsed: Dict[str, Any] = {}
+            try:
+                raw_parsed = json.loads(item.get("raw_json") or "{}")
+            except Exception:
+                raw_parsed = {}
+
+            mode = raw_parsed.get("pricing_mode", "ONE_WAY_SUM")
+            if target_mode and mode.upper() != target_mode:
+                continue
+
+            item["pricing_mode"] = mode
+            item["one_way_total_price"] = raw_parsed.get("one_way_total_price")
+            item["roundtrip_outer_price"] = raw_parsed.get("roundtrip_outer_price")
+            item["multi_city_price"] = raw_parsed.get("multi_city_price")
+            item["second_stopover_hub"] = raw_parsed.get("second_stopover_hub", "")
+            item["second_stopover_days"] = raw_parsed.get("second_stopover_days", 0)
+            item["legs"] = raw_parsed.get("legs", [])
+            item["deep_links"] = raw_parsed.get("deep_links", {})
+            item.pop("raw_json", None)
+            results.append(item)
+
+        if target_mode:
+            return results[max(0, offset):max(0, offset) + fetch_limit]
+        return results[:fetch_limit]
+
+    def get_pattern_price_comparison(self) -> List[Dict[str, Any]]:
+        """Query the v_pattern_price_comparison analytical view."""
+        cursor = self._conn.cursor()
+        cursor.execute("SELECT * FROM v_pattern_price_comparison ORDER BY min_total_price ASC")
+        return [dict(r) for r in cursor.fetchall()]
+
+    def get_stopover_hub_analytics(self) -> List[Dict[str, Any]]:
+        """Query the v_stopover_hub_analytics geo-joined analytical view."""
+        cursor = self._conn.cursor()
+        cursor.execute("SELECT * FROM v_stopover_hub_analytics ORDER BY min_total_price ASC")
+        return [dict(r) for r in cursor.fetchall()]
+
+    def get_price_by_outbound_date(self, pattern: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Aggregate minimum & average combination prices per outbound departure date."""
+        cursor = self._conn.cursor()
+        if pattern:
+            cursor.execute("""
+                SELECT
+                    outbound_date,
+                    COUNT(*) AS evaluated_count,
+                    SUM(CASE WHEN status = 'VALID_DEAL' THEN 1 ELSE 0 END) AS valid_deals,
+                    MIN(total_price) AS min_price,
+                    ROUND(AVG(total_price), 2) AS avg_price
+                FROM route_combinations
+                WHERE pattern = ? AND total_price IS NOT NULL
+                GROUP BY outbound_date
+                ORDER BY outbound_date ASC
+            """, (pattern.strip().upper(),))
+        else:
+            cursor.execute("""
+                SELECT
+                    outbound_date,
+                    COUNT(*) AS evaluated_count,
+                    SUM(CASE WHEN status = 'VALID_DEAL' THEN 1 ELSE 0 END) AS valid_deals,
+                    MIN(total_price) AS min_price,
+                    ROUND(AVG(total_price), 2) AS avg_price
+                FROM route_combinations
+                WHERE total_price IS NOT NULL
+                GROUP BY outbound_date
+                ORDER BY outbound_date ASC
+            """)
+        return [dict(r) for r in cursor.fetchall()]
+
+    def get_recent_runs(self, limit: int = 10) -> List[Dict[str, Any]]:
+        """Return recent search execution runs ordered newest first."""
+        cursor = self._conn.cursor()
+        cursor.execute("SELECT * FROM search_runs ORDER BY id DESC LIMIT ?", (max(1, min(limit, 50)),))
+        return [dict(r) for r in cursor.fetchall()]
+
+    def get_filter_options(self) -> Dict[str, List[str]]:
+        """Return distinct available filter values from persisted deals and combinations."""
+        cursor = self._conn.cursor()
+        opts: Dict[str, List[str]] = {}
+        for col, key in (
+            ("origin", "origins"),
+            ("return_airport", "returns"),
+            ("stopover_hub", "hubs"),
+            ("pattern", "patterns"),
+        ):
+            cursor.execute(f"SELECT DISTINCT {col} FROM deals WHERE {col} != '' ORDER BY {col} ASC")
+            opts[key] = [row[0] for row in cursor.fetchall()]
+        return opts
+
+    def get_airport_catalog_grouped(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Return airports grouped into DACH origins, stopover hubs, and destination candidates."""
+        cursor = self._conn.cursor()
+        cursor.execute("""
+            SELECT iata, name, city, country, region, is_origin_candidate, is_stopover_hub
+            FROM airports
+            ORDER BY country ASC, city ASC, iata ASC
+        """)
+        origins: List[Dict[str, Any]] = []
+        hubs: List[Dict[str, Any]] = []
+        destinations: List[Dict[str, Any]] = []
+        for row in cursor.fetchall():
+            rec = dict(row)
+            if rec["is_origin_candidate"]:
+                origins.append(rec)
+            else:
+                destinations.append(rec)
+            if rec["is_stopover_hub"]:
+                hubs.append(rec)
+        return {
+            "origins": origins,
+            "hubs": hubs,
+            "destinations": destinations,
+        }
+
+    def get_cache_stats(self) -> Dict[str, int]:
+        """Return count of active (non-expired) reusable cached legs and round-trip fares."""
+        now_iso = datetime.now().isoformat()
+        cursor = self._conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) AS cnt FROM search_cache WHERE expires_at > ? AND cache_key LIKE 'leg:%'",
+            (now_iso,),
+        )
+        cached_legs = cursor.fetchone()["cnt"]
+        cursor.execute(
+            "SELECT COUNT(*) AS cnt FROM search_cache WHERE expires_at > ? AND cache_key LIKE 'rt:%'",
+            (now_iso,),
+        )
+        cached_roundtrips = cursor.fetchone()["cnt"]
+        return {
+            "cached_legs": cached_legs,
+            "cached_roundtrips": cached_roundtrips,
+            "cached_total": cached_legs + cached_roundtrips,
+        }
+
+    def iter_table_chunks(self, table_name: str, chunk_size: int = 2000):
+        """Yield (column_names, rows_batch) chunks for O(chunk_size) streaming HTTP/file exports."""
+        if table_name not in self.EXPORTABLE_TABLES:
+            raise ValueError(f"Unsupported table '{table_name}'. Allowed: {self.EXPORTABLE_TABLES}")
+        cursor = self._conn.cursor()
+        cursor.execute(f"SELECT * FROM {table_name}")
+        col_names = [desc[0] for desc in cursor.description]
+        while True:
+            batch = cursor.fetchmany(chunk_size)
+            if not batch:
+                break
+            yield col_names, batch
