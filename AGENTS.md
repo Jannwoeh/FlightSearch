@@ -32,6 +32,10 @@ Der Kern bleibt eine **schlanke, wartungsarme Python-CLI- & GitHub-Actions-Pipel
    - Neue Kanäle als eigenständige Module unter `notifier/` hinter einer gemeinsamen Schnittstelle anlegen.
 3. **Zukünftige Web-Oberfläche / Dashboard:**
    - Geschäftslogik (`engine/`) und Datenzugriff (`database/`) strikt frei von CLI-`print()`-Ausgaben halten, damit eine spätere Web-API oder ein Dashboard direkt auf `SearchEngine` und `Database` aufsetzen kann.
+4. **Big-Data- & Analytics-Ausrichtung (verbindlich für alle künftigen Implementierungen):**
+   - **Streaming & Speicher-Effizienz:** Große kombinatorische Suchräume (z. B. viele Flughäfen × Daten × Hubs) stets über **Lazy-Generatoren (`Iterator`)** und **Batch-/Chunk-Verarbeitung** statt ungebundener In-Memory-Listen abarbeiten.
+   - **Parallelität & Mehrstufen-Pruning:** Externe Abfragen konsequent deduplizieren, parallelisieren (Worker-Pools mit sauberem Backpressure) und durch mehrstufiges Early-Pruning minimieren.
+   - **Analytisches Datenmodell:** Normalisierte Dimensionstabellen (z. B. `airports` mit Geo-Koordinaten) kombiniert mit append-only Faktentabellen/Zeitreihen (`leg_price_observations`, `route_combinations`), zusammengesetzten Indizes, `WAL`-Mode und **Batch-Writes (`executemany`)** nutzen, sodass Preis-Analytics, Trend-Auswertungen und spätere Exporte (z. B. Parquet/DuckDB/BI) direkt möglich sind.
 
 ---
 
