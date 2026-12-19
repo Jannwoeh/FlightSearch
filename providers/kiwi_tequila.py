@@ -109,6 +109,41 @@ class KiwiTequilaProvider(FlightProvider):
 
         return []
 
+    def search_roundtrip(
+        self,
+        origin: str,
+        destination: str,
+        outbound_date: str,
+        return_date: str,
+    ) -> Optional[float]:
+        """Search round-trip fares via Kiwi /v2/search endpoint."""
+        if not self.api_key:
+            return None
+        out_dt = self._format_date(outbound_date)
+        ret_dt = self._format_date(return_date)
+        params = {
+            "fly_from": origin,
+            "fly_to": destination,
+            "date_from": out_dt,
+            "date_to": out_dt,
+            "return_from": ret_dt,
+            "return_to": ret_dt,
+            "flight_type": "round",
+            "curr": "EUR",
+            "max_stopovers": 2,
+            "limit": 5,
+        }
+        url = f"{self.BASE_URL}/v2/search"
+        try:
+            response = requests.get(url, headers=self._headers(), params=params, timeout=self.timeout)
+            if response.status_code == 200:
+                data = response.json()
+                prices = [float(item["price"]) for item in data.get("data", []) if item.get("price") is not None]
+                return min(prices) if prices else None
+        except requests.RequestException as e:
+            logger.warning(f"Kiwi roundtrip request exception: {e}")
+        return None
+
     def search_multi_city(
         self,
         slices: List[Dict[str, str]],

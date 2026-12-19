@@ -140,10 +140,62 @@ class SerpApiFlightsProvider(FlightProvider):
 
         return legs
 
+    def search_roundtrip(
+        self,
+        origin: str,
+        destination: str,
+        outbound_date: str,
+        return_date: str,
+    ) -> Optional[float]:
+        """Query SerpApi Google Flights for a round-trip fare (type=1)."""
+        params = {
+            "departure_id": origin,
+            "arrival_id": destination,
+            "outbound_date": outbound_date,
+            "return_date": return_date,
+            "type": "1",
+        }
+        data = self._query_api(params)
+        if not data:
+            return None
+        prices = [
+            float(group["price"])
+            for key in ("best_flights", "other_flights")
+            for group in (data.get(key) or [])
+            if group.get("price") is not None
+        ]
+        return min(prices) if prices else None
+
+    def search_multi_city_price(
+        self,
+        slices: List[Dict[str, str]],
+    ) -> Optional[float]:
+        """Query SerpApi Google Flights for a combined multi-city fare (type=3)."""
+        if not slices:
+            return None
+        import json as _json
+        multi_city_payload = [
+            {"departure_id": s["origin"], "arrival_id": s["destination"], "date": s["date"]}
+            for s in slices
+        ]
+        params = {
+            "type": "3",
+            "multi_city_json": _json.dumps(multi_city_payload),
+        }
+        data = self._query_api(params)
+        if not data:
+            return None
+        prices = [
+            float(group["price"])
+            for key in ("best_flights", "other_flights")
+            for group in (data.get(key) or [])
+            if group.get("price") is not None
+        ]
+        return min(prices) if prices else None
+
     def search_multi_city(
         self,
         slices: List[Dict[str, str]],
     ) -> List[Itinerary]:
         """SerpApi Google Flights multi-city search (type=3) or leg assembly."""
-        # Query legs and assemble
         return []
