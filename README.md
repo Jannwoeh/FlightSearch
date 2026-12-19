@@ -57,11 +57,8 @@ Die Standardkonfiguration in [`config.py`](config.py) ist auf Multi-City-/Open-J
 | **Abflug- & Rückkehrflughäfen** | `FRA`, `MUC`, `STR`, `VIE`, `SZG` | Open-Jaw erlaubt (Abflug- und Rückkehrflughafen dürfen abweichen) |
 | **Vietnam-Gabelflug** | `HAN` ↔ `SGN` | Einreise über Hanoi / Ausreise über Ho-Chi-Minh-Stadt oder umgekehrt |
 | **Erlaubte Stopover-Hubs** | `KUL`, `SIN`, `TPE`, `PEK`, `PKX`, `PVG`, `CAN`, `SZX`, `CTU`, `CKG`, `HKG` | Mehrtägiger Aufenthalt auf Hin- oder Rückweg |
-| **Verbotene Stopover-Hubs** | `BKK`, `DMK` | Als 3–4-Tage-Stopover ausgeschlossen (reiner Transit < 24h zulässig) |
-| **Nahost-Ausschluss** | Aktiv (`MIDDLE_EAST_AIRPORTS` & `MIDDLE_EAST_AIRLINE_CODES`) | Nulltoleranz für Transit-Flughäfen (u. a. `DXB`, `DOH`, `AUH`, `RUH`, `MCT`, `AMM`, `TLV`) und Nahost-Airlines |
 | **Reisezeitraum** | Abflug `2027-08-01` bis `2027-08-31`, Rückkehr ≤ `2027-08-29` | Konfigurierbar über `OUTBOUND_*` und `LATEST_RETURN_ARRIVAL_DATE` |
 | **Aufenthaltsdauern** | Vietnam `12–14` Tage, Stopover `3–4` Tage | Konfigurierbar über `MIN_*` / `MAX_*` |
-| **Budgetgrenzen** | Top-Deal ≤ `750 €`, Maximum ≤ `800 €` | Konfigurierbar über `TOP_DEAL_PRICE_EUR` und `MAX_PRICE_EUR` |
 
 ---
 
@@ -176,8 +173,15 @@ Der Workflow [`.github/workflows/flight_search.yml`](.github/workflows/flight_se
 
 ```text
 FlightSearch/
-├── .github/workflows/
-│   └── flight_search.yml            # CI-Testlauf & 2x täglicher Cron-Workflow mit SQLite-Cache
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml                   # PR-CI (Ruff-Linting, Privacy-Check, Tests, Smoke-Test)
+│   │   ├── ai_review.yml            # Automatisiertes Gemini-KI-Code-Review für Pull Requests
+│   │   └── flight_search.yml        # 2x täglicher Cron-Workflow mit SQLite-Cache
+│   ├── scripts/
+│   │   └── ai_review.py             # Gemini-Review-Skript (SSE-Streaming, Retries, Fallback)
+│   ├── review_prompt.md             # Verbindliche Prüfkriterien für das KI-Code-Review
+│   └── review_schema.json           # JSON-Response-Schema für strukturierte Review-Urteile
 ├── .env.example                     # Dokumentierte Konfigurationsvorlage (ohne Secrets)
 ├── .gitignore                       # Ausschluss von .env, Datenbanken, Reports, Logs & Secrets
 ├── AGENTS.md                        # Verbindliche Architektur-, Sicherheits- & Git-Richtlinien
