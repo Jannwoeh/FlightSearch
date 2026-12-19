@@ -163,12 +163,16 @@ def build_email_content(
             )
 
         leg_buttons = []
-        if d.deep_links.get("google_flights_leg1"):
-            leg_buttons.append(f'<a href="{d.deep_links["google_flights_leg1"]}" target="_blank" style="display: inline-block; background-color: #ffffff; color: #0284c7; text-decoration: none; padding: 5px 10px; border-radius: 4px; font-size: 12px; font-weight: 600; margin-right: 6px; border: 1px solid #bae6fd;">Teilstrecke 1 prüfen</a>')
-        if d.deep_links.get("google_flights_leg2"):
-            leg_buttons.append(f'<a href="{d.deep_links["google_flights_leg2"]}" target="_blank" style="display: inline-block; background-color: #ffffff; color: #0284c7; text-decoration: none; padding: 5px 10px; border-radius: 4px; font-size: 12px; font-weight: 600; margin-right: 6px; border: 1px solid #bae6fd;">Teilstrecke 2 prüfen</a>')
-        if d.deep_links.get("google_flights_leg3"):
-            leg_buttons.append(f'<a href="{d.deep_links["google_flights_leg3"]}" target="_blank" style="display: inline-block; background-color: #ffffff; color: #0284c7; text-decoration: none; padding: 5px 10px; border-radius: 4px; font-size: 12px; font-weight: 600; border: 1px solid #bae6fd;">Teilstrecke 3 prüfen</a>')
+        if d.deep_links.get("google_flights_roundtrip"):
+            leg_buttons.append(
+                f'<a href="{d.deep_links["google_flights_roundtrip"]}" target="_blank" style="display: inline-block; background-color: #ecfdf5; color: #047857; text-decoration: none; padding: 5px 10px; border-radius: 4px; font-size: 12px; font-weight: 600; margin-right: 6px; border: 1px solid #a7f3d0;">Hin-&amp;-Rückflug prüfen</a>'
+            )
+        for leg_idx in range(1, len(d.legs) + 1):
+            key = f"google_flights_leg{leg_idx}"
+            if d.deep_links.get(key):
+                leg_buttons.append(
+                    f'<a href="{d.deep_links[key]}" target="_blank" style="display: inline-block; background-color: #ffffff; color: #0284c7; text-decoration: none; padding: 5px 10px; border-radius: 4px; font-size: 12px; font-weight: 600; margin-right: 6px; border: 1px solid #bae6fd;">Teilstrecke {leg_idx} prüfen</a>'
+                )
 
         card = f"""
         <div style="background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; margin-bottom: 24px; overflow: hidden; box-shadow: 0 2px 6px rgba(0,0,0,0.06);">
