@@ -131,6 +131,8 @@ python3 main.py [OPTIONEN]
 | `--no-benchmark` | Überspringt 2-Leg-`NO_STOPOVER`-Benchmark-Routen |
 | `--export-analytics <ORDNER>` | Streaming-Export aller Big-Data-Tabellen aus SQLite (`jsonl` oder `csv`, O(chunk_size) RAM) |
 | `--export-format {jsonl,csv}` | Exportformat für `--export-analytics` (Standard: `jsonl`, direkt lesbar mit DuckDB/Polars/Spark) |
+| `--serve` | Startet das integrierte Zero-Dependency Web-Dashboard & Analytics-Frontend |
+| `--host <IP>` / `--port <PORT>` | Bind-Adresse und Port für `--serve` (Standard: `127.0.0.1:8080`, für VM: `--host 0.0.0.0`) |
 | `--step-days <N>` | Abtastschritt in Tagen für Abflugdaten (Standard: `1` = jeder Tag) |
 | `--max-deals <N>` | Maximale Anzahl angezeigter/versendeter Top-Deals (Standard: `25`) |
 | `--log-level {DEBUG,INFO,WARNING,ERROR}` | Steuert die Logging-Ausgabe |

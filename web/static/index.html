@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FlightSearch — Multi-City &amp; Big-Data Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-icon">✈️</span>
+        <div>
+          <h1>FlightSearch</h1>
+          <p class="subtitle">Multi-City, Open-Jaw &amp; Big-Data Analytics</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="runStatusBadge" class="status-pill status-idle">Bereit</div>
+        <select id="runProviderSelect" class="select-compact" title="Provider für Hintergrund-Suchlauf">
+          <option value="mock">Provider: Mock (Demo)</option>
+          <option value="direct">Provider: Direct Google Flights</option>
+          <option value="serpapi">Provider: SerpApi</option>
+          <option value="tequila">Provider: Kiwi Tequila</option>
+        </select>
+        <button id="btnStartSearch" class="btn btn-primary">▶ Suchlauf starten</button>
+        <button id="btnRefresh" class="btn btn-ghost" title="Daten aktualisieren">↻</button>
+      </div>
+    </header>
+
+    <section class="kpi-grid" id="kpiGrid">
+      <div class="kpi-card">
+        <span class="kpi-label">Günstigster Deal</span>
+        <strong class="kpi-value accent-green" id="kpiCheapest">—</strong>
+        <span class="kpi-sub" id="kpiBudgetSub">Budget-Limit: —</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Top-Deals (&le; Zielpreis)</span>
+        <strong class="kpi-value accent-blue" id="kpiTopDeals">—</strong>
+        <span class="kpi-sub" id="kpiValidDealsSub">Gültige Deals gesamt: —</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Evaluierte Kombinationen</span>
+        <strong class="kpi-value" id="kpiCombos">—</strong>
+        <span class="kpi-sub" id="kpiAirportsSub">Flughäfen im Katalog: —</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Big-Data Beobachtungen</span>
+        <strong class="kpi-value accent-purple" id="kpiObs">—</strong>
+        <span class="kpi-sub" id="kpiObsSub">Legs / Roundtrips / Combos</span>
+      </div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="deals">🔥 Top-Kombinationen</button>
+      <button class="tab-btn" data-tab="analytics">📊 Big-Data Analytics</button>
+      <button class="tab-btn" data-tab="export">📦 Export &amp; DuckDB</button>
+    </nav>
+
+    <!-- TAB 1: DEALS -->
+    <main id="tab-deals" class="tab-panel active">
+      <section class="filter-bar">
+        <div class="filter-group">
+          <label for="fOrigin">Abflug</label>
+          <select id="fOrigin"><option value="">Alle</option></select>
+        </div>
+        <div class="filter-group">
+          <label for="fReturn">Rückkehr</label>
+          <select id="fReturn"><option value="">Alle</option></select>
+        </div>
+        <div class="filter-group">
+          <label for="fHub">Stopover-Hub</label>
+          <select id="fHub">
+            <option value="">Alle</option>
+            <option value="NONE">Ohne Stopover</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <label for="fPattern">Pattern</label>
+          <select id="fPattern">
+            <option value="">Alle Patterns</option>
+            <option value="NO_STOPOVER">NO_STOPOVER (2 Legs)</option>
+            <option value="STOPOVER_OUTBOUND">STOPOVER_OUTBOUND (3 Legs)</option>
+            <option value="STOPOVER_INBOUND">STOPOVER_INBOUND (3 Legs)</option>
+            <option value="HUB_ROUNDTRIP">HUB_ROUNDTRIP (4 Legs)</option>
+            <option value="DOUBLE_STOPOVER">DOUBLE_STOPOVER (4 Legs)</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <label for="fPricing">Tarifmodell</label>
+          <select id="fPricing">
+            <option value="">Alle Modelle</option>
+            <option value="ONE_WAY_SUM">ONE_WAY_SUM</option>
+            <option value="ROUNDTRIP_HUB_COMBO">ROUNDTRIP_HUB_COMBO</option>
+            <option value="ROUNDTRIP_DIRECT">ROUNDTRIP_DIRECT</option>
+            <option value="MULTI_CITY_TICKET">MULTI_CITY_TICKET</option>
+          </select>
+        </div>
+        <div class="filter-group">
+          <label for="fMaxPrice">Max. Preis (&euro;)</label>
+          <input id="fMaxPrice" type="number" min="100" max="5000" step="25" placeholder="z. B. 800" />
+        </div>
+        <div class="filter-actions">
+          <button id="btnApplyFilters" class="btn btn-primary">Filtern</button>
+          <button id="btnResetFilters" class="btn btn-ghost">Reset</button>
+        </div>
+      </section>
+
+      <div class="section-header">
+        <h2 id="dealsHeading">Gefundene Flugkombinationen</h2>
+        <span class="muted" id="dealsCountLabel">Lade...</span>
+      </div>
+
+      <div id="dealsList" class="deals-list"></div>
+    </main>
+
+    <!-- TAB 2: BIG-DATA ANALYTICS -->
+    <main id="tab-analytics" class="tab-panel">
+      <div class="analytics-grid">
+        <section class="panel-card">
+          <div class="panel-header">
+            <h3>Preisvergleich nach Pattern &amp; Tarifmodell</h3>
+            <span class="muted">Quelle: v_pattern_price_comparison</span>
+          </div>
+          <div id="patternChart" class="chart-box"></div>
+          <div id="patternTableWrap" class="table-wrap"></div>
+        </section>
+
+        <section class="panel-card">
+          <div class="panel-header">
+            <h3>Stopover-Hub-Ranking (Geo-Analytics)</h3>
+            <span class="muted">Quelle: v_stopover_hub_analytics</span>
+          </div>
+          <div id="hubChart" class="chart-box"></div>
+          <div id="hubTableWrap" class="table-wrap"></div>
+        </section>
+      </div>
+
+      <section class="panel-card full-width">
+        <div class="panel-header">
+          <h3>Preisentwicklung nach Abflugdatum</h3>
+          <select id="trendPatternSelect" class="select-compact">
+            <option value="">Alle Patterns kombiniert</option>
+            <option value="NO_STOPOVER">NO_STOPOVER</option>
+            <option value="STOPOVER_OUTBOUND">STOPOVER_OUTBOUND</option>
+            <option value="STOPOVER_INBOUND">STOPOVER_INBOUND</option>
+            <option value="HUB_ROUNDTRIP">HUB_ROUNDTRIP</option>
+            <option value="DOUBLE_STOPOVER">DOUBLE_STOPOVER</option>
+          </select>
+        </div>
+        <div id="trendChart" class="chart-box chart-tall"></div>
+      </section>
+    </main>
+
+    <!-- TAB 3: EXPORT & DUCKDB -->
+    <main id="tab-export" class="tab-panel">
+      <section class="panel-card full-width">
+        <div class="panel-header">
+          <h3>Streaming-Export für Big-Data-Pipelines</h3>
+          <span class="muted">O(chunk_size) RAM — direkt lesbar mit DuckDB, Polars, Spark &amp; Pandas</span>
+        </div>
+        <div id="exportGrid" class="export-grid"></div>
+      </section>
+
+      <section class="panel-card full-width">
+        <div class="panel-header">
+          <h3>DuckDB Quickstart (SQL direkt auf Export-Dateien)</h3>
+        </div>
+        <pre class="code-block"><code>-- Beispiel: Top-Stopover-Hubs &amp; Ersparnis durch Round-Trip-Tarife direkt analysieren
+SELECT pattern, pricing_mode,
+       COUNT(*) AS combos,
+       ROUND(MIN(effective_total_price), 2) AS min_eur,
+       ROUND(AVG(one_way_total_price - effective_total_price), 2) AS avg_savings_eur
+FROM read_json_auto('combination_price_observations.jsonl')
+WHERE status = 'VALID_DEAL'
+GROUP BY 1, 2
+ORDER BY min_eur ASC;</code></pre>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

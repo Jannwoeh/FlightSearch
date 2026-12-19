@@ -204,6 +204,23 @@ def main() -> int:
         help="Format for --export-analytics (default: jsonl)",
     )
     parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Start the zero-dependency Web Dashboard & Big-Data Analytics UI",
+    )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Bind host for --serve (default: 127.0.0.1; use 0.0.0.0 on a remote VM)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8080,
+        help="Bind port for --serve (default: 8080)",
+    )
+    parser.add_argument(
         "--log-level",
         default=config.log_level,
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -254,6 +271,12 @@ def main() -> int:
     if args.clear_cache:
         deleted = db.clear_cache()
         logger.info(f"Search cache successfully cleared ({deleted} entries removed).")
+        return 0
+
+    if args.serve:
+        from web.server import run_dashboard_server
+
+        run_dashboard_server(host=args.host, port=args.port, cfg=cfg, db=db)
         return 0
 
     if args.status:
